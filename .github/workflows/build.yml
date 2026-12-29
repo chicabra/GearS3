@@ -15,7 +15,10 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Generate project
-        run: xcodegen generate
+        run: |
+          xcodegen generate
+          echo "build-${{ github.run_number }} $(git log -1 --format=%s)" > VERSION
+          zip -qry GearBridge-project.zip GearBridge.xcodeproj Info.plist Sources VERSION
       - name: Build unsigned .ipa
         run: |
           set -o pipefail
@@ -34,8 +37,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="build-${{ github.run_number }}"
-          gh release create "$TAG" GearBridge.ipa --title "GearBridge $TAG" --notes "Automated unsigned build. Sign with Sideloadly." || \
-          gh release upload "$TAG" GearBridge.ipa --clobber
+          gh release create "$TAG" GearBridge.ipa GearBridge-project.zip --title "GearBridge $TAG" --notes "Automated unsigned build. Sign with Sideloadly." || \
+          gh release upload "$TAG" GearBridge.ipa GearBridge-project.zip --clobber
           echo "Released $TAG"
       - name: Also keep as a workflow artifact
         if: always()
