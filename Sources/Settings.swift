@@ -21,6 +21,9 @@ enum Settings {
         get { d.object(forKey: "readAloud") as? Bool ?? true }
         set { d.set(newValue, forKey: "readAloud") }
     }
+    /// Fine tuning set from the computer through remote.json, so it needs no new version of the app.
+    static func tune(_ name: String, _ standard: Double) -> Double { d.object(forKey: "tune." + name) as? Double ?? standard }
+
     static var maxTokens: Int {
         get { let m = d.integer(forKey: "maxTokens"); return m > 0 ? m : 1024 }
         set { d.set(newValue, forKey: "maxTokens") }

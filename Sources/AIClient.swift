@@ -69,12 +69,13 @@ enum AIClient {
 
     private enum Event { case answer(Answer), failed(Error, Int), tick }
 
-    /// Asks the chosen model. An attempt can stall while a locked iPhone wakes its network, so another one starts after
-    /// four seconds, or at once after a failure, moving on to the next models. The first answer wins.
+    /// Asks the chosen model. It can be slow, or stall while a locked iPhone wakes its network, so another try starts after
+    /// a few seconds with the next model, or at once after a failure. The first answer wins, so a slow or used-up model
+    /// never holds up the watch.
     static func ask(_ provider: Provider, _ turns: [Turn], note: @escaping @Sendable (String) -> Void = { _ in }) async throws -> Answer {
         if provider.usesAccount { return try await ChatGPTAccount.shared.ask(turns) }
         if provider.usesApp { return try await AppRelay.shared.ask(provider, turns) }
-        let models = Array(([provider.model, provider.model] + provider.fallbackModels.filter { $0 != provider.model }).prefix(5))
+        let models = Array(([provider.model] + provider.fallbackModels.filter { $0 != provider.model }).prefix(5))
         let ready = await MainActor.run { Warm.shared.take(provider) }
         let start = Date()
         let result: Result<Answer, Error> = await withTaskGroup(of: Event.self) { group in
@@ -95,7 +96,7 @@ enum AIClient {
                     }
                 }
             }
-            func timer() { group.addTask { try? await Task.sleep(nanoseconds: 4_000_000_000); return .tick } }
+            func timer() { group.addTask { try? await Task.sleep(nanoseconds: UInt64(Settings.tune("secondTry", 2.5) * 1_000_000_000)); return .tick } }
             var next = 1, running = 1
             var firstError: Error?
             attempt(0)

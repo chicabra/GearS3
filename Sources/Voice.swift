@@ -7,7 +7,6 @@ final class Dictation {
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
     private var committed = "", current = "", finished = true
-    private var changed = Date()
     private var update: ((String, Bool) -> Void)?
     private let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: Double(Wire.sampleRate), channels: 1, interleaved: true)!
 
@@ -17,7 +16,7 @@ final class Dictation {
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
         request.addsPunctuation = true
-        request.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
+        request.requiresOnDeviceRecognition = Settings.tune("onDeviceDictation", 1) > 0 && recognizer.supportsOnDeviceRecognition
         self.request = request
         self.update = update
         committed = ""; current = ""; finished = false
@@ -26,7 +25,7 @@ final class Dictation {
                 guard let self, let request, self.request === request, !self.finished else { return }
                 if let result {
                     let text = result.bestTranscription.formattedString
-                    if !text.isEmpty { if text != self.current { self.changed = Date() }; self.current = text }
+                    if !text.isEmpty { self.current = text }
                     if result.isFinal { self.finish(); return }
                     self.update?(self.text, false)
                     // On-device recognition restarts its text after a pause; keep what came before.
@@ -53,19 +52,9 @@ final class Dictation {
     func end() {
         guard let request, !finished else { return }
         request.endAudio()
-        changed = Date()
-        settle(request)
         DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self, weak request] in
             guard let self, let request, self.request === request else { return }
             self.finish()
-        }
-    }
-
-    /// On-device recognition often never says it is done: take the text once it has stopped changing.
-    private func settle(_ request: SFSpeechAudioBufferRecognitionRequest) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self, weak request] in
-            guard let self, let request, self.request === request, !self.finished else { return }
-            if !self.text.isEmpty, Date().timeIntervalSince(self.changed) > 1.8 { self.finish() } else { self.settle(request) }
         }
     }
 
@@ -91,6 +80,8 @@ final class Speaker {
         let guess = NLLanguageRecognizer.dominantLanguage(for: text)?.rawValue
         let preferred = Locale.preferredLanguages.first ?? "fr-FR"
         utterance.voice = Speaker.bestVoice(guess.map { preferred.hasPrefix($0) ? preferred : $0 } ?? preferred)
+        utterance.rate = AVSpeechUtteranceDefaultSpeechRate * Float(Settings.tune("voiceSpeed", 1))
+        let gain = Float(Settings.tune("voiceGain", 1))
         let target = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: Double(Wire.sampleRate), channels: 1, interleaved: true)!
         var converter: AVAudioConverter?
         var ended = false
@@ -109,6 +100,7 @@ final class Speaker {
                         return pcm
                     }
                     if converted.frameLength > 0 { samples = Array(UnsafeBufferPointer(start: converted.int16ChannelData![0], count: Int(converted.frameLength))) }
+                    if gain != 1 { samples = samples.map { Int16(max(-32767, min(32767, Float($0) * gain))) } }
                 }
             }
             let last = pcm.frameLength == 0
