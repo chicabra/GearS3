@@ -4,7 +4,7 @@ permissions:
   contents: write
 jobs:
   ipa:
-    runs-on: macos-latest
+    runs-on: macos-26-intel  # separate pool from the often-full arm64 one
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -26,6 +26,9 @@ jobs:
           cp -R "build/Build/Products/Release-iphoneos/GearBridge.app" Payload/
           zip -qry GearBridge.ipa Payload
           ls -la GearBridge.ipa
+      - name: Surface compiler errors
+        if: failure()
+        run: grep -E "error:" build.log | sort -u | head -9 | sed -E 's/^/::error::/' || true
       - name: Publish the .ipa as a Release so it has a stable download URL
         env:
           GH_TOKEN: ${{ github.token }}
