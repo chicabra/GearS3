@@ -153,6 +153,7 @@ struct ProviderView: View {
         .navigationTitle(provider.name)
         .onAppear { viaApp = provider.usesApp; key = provider.key; model = provider.usesDefaultModel ? "" : provider.model }
         .task { await loadModels() }
+        .onChange(of: viaApp) { save() }
         .onChange(of: model) { save() } // before the list screen closes and onAppear reloads the saved value
         .onDisappear(perform: save)
     }

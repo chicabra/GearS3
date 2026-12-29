@@ -3,21 +3,35 @@
 # It downloads the latest project from github.com/chicabra/GearS3, signs it with the Apple ID already
 # signed in to Xcode, and installs it. It never asks for or sees your Apple ID password.
 REPO="chicabra/GearS3"
-WORK="$HOME/Downloads/GearBridge-install"
+HOME_DIR="$HOME/Library/Application Support/GearBridge"
+AGENT="$HOME/Library/LaunchAgents/fr.chicabra.gearbridge.update.plist"
+AUTO=0; [ "$1" = "--auto" ] && AUTO=1      # run by macOS in the background: never waits for a key
+if [ $AUTO = 1 ]; then WORK="$HOME_DIR/work"; else WORK="$HOME/Downloads/GearBridge-install"; fi
 LOG="$WORK/log.txt"
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
-mkdir -p "$WORK"; : > "$LOG"
+mkdir -p "$WORK" "$HOME_DIR"; : > "$LOG"
 say(){ echo; echo "$*" | tee -a "$LOG"; }
-stop(){ say "STOP: $*"; echo; read -r -p "Appuie sur Entrée pour fermer / Press Enter to close"; exit 1; }
-pause(){ echo; read -r -p "$1"; }
+stop(){ say "STOP: $*"; [ $AUTO = 1 ] && exit 1; echo; read -r -p "Appuie sur Entrée pour fermer / Press Enter to close"; exit 1; }
+pause(){ [ $AUTO = 1 ] && { echo "needs you: $1" >> "$LOG"; exit 0; }; echo; read -r -p "$1"; }
 
 say "=== Gear Bridge, $(date) === macOS $(sw_vers -productVersion)"
+
+# Which version is the newest, and is there anything to do?
+LATEST=$(curl -fsSI "https://github.com/$REPO/releases/latest" 2>>"$LOG" | tr -d '\r' | sed -nE 's#^[Ll]ocation:.*/tag/(build-[0-9]+)$#\1#p')
+[ -n "$LATEST" ] || stop "GitHub ne répond pas."
+if [ $AUTO = 1 ]; then
+  read -r HAVE WHEN < "$HOME_DIR/installed" 2>/dev/null
+  AGE=$(( ($(date +%s) - ${WHEN:-0}) / 86400 ))
+  # Same version and signature younger than 5 days (Apple's free signature lasts 7): nothing to do.
+  [ "$HAVE" = "$LATEST" ] && [ $AGE -lt 5 ] && { say "à jour : $LATEST"; exit 0; }
+fi
+opened(){ [ $AUTO = 1 ] || open -a Xcode; }
 
 # 1. Xcode ready?
 [ -d "$DEVELOPER_DIR" ] || stop "Xcode est introuvable dans Applications."
 until xcodebuild -checkFirstLaunchStatus >>"$LOG" 2>&1 && xcodebuild -version >>"$LOG" 2>&1; do
   say "Xcode n'est pas encore initialisé. Je l'ouvre : accepte la licence et laisse-le finir d'installer ses composants."
-  open -a Xcode; pause "Quand Xcode est prêt, appuie sur Entrée"
+  opened; pause "Quand Xcode est prêt, appuie sur Entrée"
 done
 say "$(xcodebuild -version | tr '\n' ' ')"
 
@@ -29,7 +43,7 @@ team(){
 TEAM=$(team)
 while [ -z "$TEAM" ]; do
   say "Aucun Apple ID dans Xcode. Je l'ouvre : menu Xcode > Settings (Réglages) > Apple Accounts > + , et connecte-toi."
-  open -a Xcode; pause "Quand ton compte apparaît avec une équipe (Personal Team), appuie sur Entrée"
+  opened; pause "Quand ton compte apparaît avec une équipe (Personal Team), appuie sur Entrée"
   TEAM=$(team)
 done
 say "Equipe de signature : $TEAM"
@@ -66,7 +80,7 @@ say "iPhone : iOS $IOS, $WIRE, mode développeur $DEVMODE"
 
 # 4. Latest project
 say "Téléchargement de la dernière version..."
-curl -fsSL -o "$WORK/project.zip" "https://github.com/$REPO/releases/latest/download/GearBridge-project.zip" 2>>"$LOG" || stop "Téléchargement impossible."
+curl -fsSL -o "$WORK/project.zip" "https://github.com/$REPO/releases/download/$LATEST/GearBridge-project.zip" 2>>"$LOG" || stop "Téléchargement impossible."
 SRC=$(mktemp -d "${TMPDIR:-/tmp}/gearbridge.XXXXXX")
 unzip -qo "$WORK/project.zip" -d "$SRC" || stop "Archive illisible."
 cat "$SRC/VERSION" 2>/dev/null | tee -a "$LOG"
@@ -93,10 +107,36 @@ say "Installation sur l'iPhone..."
 APP="$SRC/build/Build/Products/Release-iphoneos/GearBridge.app"
 xcrun devicectl device install app --device "$DEV" "$APP" 2>&1 | tee -a "$LOG"
 [ "${PIPESTATUS[0]}" = 0 ] || stop "L'installation a échoué. Dis-le à Claude, il peut lire le journal."
-say "INSTALLED $BUNDLE"
+say "INSTALLED $BUNDLE $LATEST"
+echo "$LATEST $(date +%s)" > "$HOME_DIR/installed"
+[ $AUTO = 1 ] && { rm -rf "$SRC"; osascript -e "display notification \"$LATEST\" with title \"Gear Bridge mis à jour\"" >/dev/null 2>&1; exit 0; }
 if ! xcrun devicectl device process launch --terminate-existing --device "$DEV" "$BUNDLE" >>"$LOG" 2>&1; then
   say "Dernière étape sur l'iPhone : Réglages > Général > VPN et gestion de l'appareil > ton Apple ID > Faire confiance. Puis ouvre Gear Bridge."
 fi
 rm -rf "$SRC"
-say "Terminé. Relance ce fichier pour chaque mise à jour, et au plus tard dans 7 jours."
+say "Terminé."
+
+# 7. Automatic updates: a small macOS background task, only if you say yes.
+if [ -f "$AGENT" ]; then
+  read -r -p "Mises à jour automatiques actives. Les arrêter ? [o/N] " A
+  case "$A" in [oOyY]*) launchctl bootout "gui/$(id -u)" "$AGENT" 2>/dev/null; rm -f "$AGENT"; say "Arrêtées.";; *) cp "$0" "$HOME_DIR/update.command";; esac
+else
+  echo "Ce Mac peut installer seul chaque nouvelle version par Wi-Fi et renouveler la signature Apple (7 jours)."
+  echo "Tout ce qui est publié sur github.com/$REPO sera alors installé sans te demander."
+  read -r -p "Activer les mises à jour automatiques ? [o/N] " A
+  case "$A" in [oOyY]*)
+    cp "$0" "$HOME_DIR/update.command"; mkdir -p "$HOME/Library/LaunchAgents"
+    cat > "$AGENT" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>fr.chicabra.gearbridge.update</string>
+  <key>ProgramArguments</key><array><string>/bin/bash</string><string>$HOME_DIR/update.command</string><string>--auto</string></array>
+  <key>StartInterval</key><integer>1800</integer>
+</dict></plist>
+PLIST
+    launchctl bootout "gui/$(id -u)" "$AGENT" 2>/dev/null
+    launchctl bootstrap "gui/$(id -u)" "$AGENT" 2>>"$LOG" && say "Activées : vérification toutes les 30 minutes quand le Mac est allumé." || say "Activation impossible.";;
+  esac
+fi
 pause "Appuie sur Entrée pour fermer"
