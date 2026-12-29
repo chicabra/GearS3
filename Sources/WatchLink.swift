@@ -34,6 +34,12 @@ final class WatchLink: NSObject, ObservableObject {
     private let speaker = Speaker()
     private var job: Task<Void, Never>?
     private var asking = false
+    private var speak = false             // the voice button on the watch
+    private var spoken: [Int16] = []      // the current answer as Gemini said it, in case the voice is switched on later
+    private var codec = ADPCM()
+    private var waiting: [Int16] = []
+    private var voiceOpen = false
+    private var lastPartial = Date.distantPast
     private var background = UIBackgroundTaskIdentifier.invalid
     private let watchUUID = CBUUID(string: Wire.watchService)
 
@@ -116,7 +122,13 @@ final class WatchLink: NSObject, ObservableObject {
 
     private var mtu: Int { min(512, max(20, subscriber?.maximumUpdateValueLength ?? 20)) }
 
-    private func send(_ packets: [Data]) { queue += packets; pump() }
+    /// Text and status go ahead of any speech still queued.
+    private func send(_ packets: [Data]) {
+        let voice: Set<UInt8> = [Wire.ToWatch.voiceStart.rawValue, Wire.ToWatch.voice.rawValue, Wire.ToWatch.voiceEnd.rawValue]
+        let first = queue.firstIndex { voice.contains($0[$0.startIndex]) }
+        if let first, let type = packets.first?.first, !voice.contains(type) { queue.insert(contentsOf: packets, at: first) } else { queue += packets }
+        pump()
+    }
 
     private func pump() {
         guard let tx, subscriber != nil else { return }
@@ -173,7 +185,15 @@ final class WatchLink: NSObject, ObservableObject {
         case .audio: dictation.append(ADPCM.decode(payload))
         case .recEnd: dictation.end()
         // The watch asks again when it has waited a while; a question already on its way is retried by AIClient.
-        case .send: if !asking { ask() }
+        case .send:
+            speak = payload.first.map { $0 == 1 } ?? Settings.readAloud
+            if !asking { ask() }
+        case .speak:
+            speak = payload.first == 1
+            if !speak { silence() }
+            else if asking { feed(spoken) }
+            else if !spoken.isEmpty { silence(); feed(spoken); closeVoice() }
+            else if !answer.isEmpty { silence(); say(answer) }
         case .ping: break // only keeps iOS from freezing the app while an answer is on its way
         case .discard: dictation.cancel(); hush(); pendingQuestion = ""
         case .quiet: hush()
@@ -193,9 +213,49 @@ final class WatchLink: NSObject, ObservableObject {
 
     private func hush() {
         job?.cancel(); job = nil; asking = false
-        speaker.stop()
-        queue.removeAll { $0.first == Wire.ToWatch.voice.rawValue || $0.first == Wire.ToWatch.voiceStart.rawValue }
+        spoken = []
+        silence()
         endBackground()
+    }
+
+    private func silence() {
+        speaker.stop()
+        waiting = []; voiceOpen = false
+        queue.removeAll { $0.first == Wire.ToWatch.voice.rawValue || $0.first == Wire.ToWatch.voiceStart.rawValue }
+    }
+
+    /// Speech for the watch, sent as it comes: 16 kHz in, small compressed packets out.
+    private func feed(_ samples: [Int16]) {
+        guard !samples.isEmpty else { return }
+        if !voiceOpen {
+            voiceOpen = true; codec = ADPCM(); waiting = []
+            send([Wire.packet(.voiceStart, Data([UInt8(Wire.sampleRate & 255), UInt8(Wire.sampleRate >> 8)]))])
+        }
+        waiting += samples
+        let block = max(2, (min(mtu, 244) - 5) * 2)
+        var packets: [Data] = [], start = 0
+        while waiting.count - start >= block {
+            packets.append(Wire.packet(.voice, codec.encode(waiting[start..<(start + block)])))
+            start += block
+        }
+        waiting.removeFirst(start)
+        send(packets)
+    }
+
+    private func closeVoice() {
+        guard voiceOpen else { return }
+        if waiting.count % 2 == 1 { waiting.append(0) }
+        if !waiting.isEmpty { send([Wire.packet(.voice, codec.encode(waiting[...]))]) }
+        send([Wire.packet(.voiceEnd)])
+        waiting = []; voiceOpen = false
+    }
+
+    /// The answer so far, shown on the watch while the rest is on its way. Flag 4 marks it as unfinished.
+    private func showPartial(_ text: String) {
+        answer = text
+        guard Date().timeIntervalSince(lastPartial) > 0.6 else { return }
+        lastPartial = Date()
+        send(Wire.text(.answer, text, mtu: mtu).map { packet in var p = packet; p[p.startIndex + 1] |= 4; return p })
     }
 
     private func ask() {
@@ -208,7 +268,13 @@ final class WatchLink: NSObject, ObservableObject {
         asking = true
         job = Task { @MainActor [weak self] in
             do {
-                let result = try await AIClient.ask(provider, turns) { line in DispatchQueue.main.async { WatchLink.shared.trace(line) } }
+                let result = try await AIClient.ask(provider, turns, note: { line in DispatchQueue.main.async { WatchLink.shared.trace(line) } },
+                    live: LiveClient.Listener(text: { [weak self] in self?.showPartial($0) }, audio: { [weak self] samples in
+                        guard let self else { return }
+                        self.spoken += samples
+                        if self.speak { self.feed(samples) }
+                    }))
+
                 guard let self, !Task.isCancelled else { return }
                 self.asking = false
                 let reply = result.text
@@ -218,7 +284,9 @@ final class WatchLink: NSObject, ObservableObject {
                 self.answer = reply
                 self.note("\(result.model) → \(reply.count) " + L("caractères", "characters"))
                 self.send(Wire.text(.answer, reply, mtu: self.mtu))
-                if Settings.readAloud { self.say(reply) } else { self.endBackground() }
+                // Gemini brings its own voice; the others are read by the iPhone's.
+                if !self.spoken.isEmpty { self.closeVoice(); self.endBackground() }
+                else if self.speak { self.say(reply) } else { self.endBackground() }
             } catch {
                 guard let self, !Task.isCancelled else { return }
                 self.asking = false
@@ -232,23 +300,8 @@ final class WatchLink: NSObject, ObservableObject {
     }
 
     private func say(_ text: String) {
-        var codec = ADPCM()
-        var waiting: [Int16] = []
-        let block = max(2, (min(mtu, 244) - 5) * 2)
-        send([Wire.packet(.voiceStart, Data([UInt8(Wire.sampleRate & 255), UInt8(Wire.sampleRate >> 8)]))])
-        speaker.speak(text, { [weak self] samples in
-            waiting += samples
-            var packets: [Data] = []
-            var start = 0
-            while waiting.count - start >= block {
-                packets.append(Wire.packet(.voice, codec.encode(waiting[start..<(start + block)])))
-                start += block
-            }
-            waiting.removeFirst(start)
-            self?.send(packets)
-        }, done: { [weak self] in
-            if !waiting.isEmpty { self?.send([Wire.packet(.voice, codec.encode(waiting[...]))]) }
-            self?.send([Wire.packet(.voiceEnd)])
+        speaker.speak(text, { [weak self] in self?.feed($0) }, done: { [weak self] in
+            self?.closeVoice()
             self?.endBackground()
         })
     }

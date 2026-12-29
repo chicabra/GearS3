@@ -29,6 +29,7 @@ targets:
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         UIBackgroundModes: [bluetooth-central, bluetooth-peripheral]
         NSBluetoothAlwaysUsageDescription: Gear Bridge relie ta Gear S3 à l’iPhone en Bluetooth.
+        NSLocationWhenInUseUsageDescription: Le nom de ta ville est ajouté à tes questions, pour la météo ou les adresses proches.
         NSLocalNetworkUsageDescription: Outil de développement (logs et réglages) sur ton réseau WiFi.
         NSBonjourServices: [_gearbridge._tcp]
         NSSpeechRecognitionUsageDescription: Ta question dictée sur la montre est transcrite en texte.

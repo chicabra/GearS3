@@ -64,6 +64,6 @@ final class AppRelay {
     private func prompt(_ turns: [Turn]) -> String {
         guard let question = turns.last else { return "" }
         let before = turns.dropLast().suffix(4).map { ($0.fromUser ? "User: " : "You: ") + $0.text }
-        return ([Settings.instructions] + (before.isEmpty ? [] : ["Earlier in this conversation:"] + before) + ["Question: " + question.text]).joined(separator: "\n")
+        return ([Settings.prompt] + (before.isEmpty ? [] : ["Earlier in this conversation:"] + before) + ["Question: " + question.text]).joined(separator: "\n")
     }
 }

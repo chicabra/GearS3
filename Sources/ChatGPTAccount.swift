@@ -176,7 +176,7 @@ final class ChatGPTAccount: NSObject, ObservableObject {
         request.httpMethod = "POST"
         request.setValue("Bearer " + (try await accessToken(renew: renew)), forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        var body: [String: Any] = ["model": model, "store": false, "stream": true, "instructions": Settings.instructions,
+        var body: [String: Any] = ["model": model, "store": false, "stream": true, "instructions": Settings.prompt,
                                    "input": turns.map { ["role": $0.fromUser ? "user" : "assistant", "content": $0.text] }]
         if web { body["tools"] = [["type": "web_search"]] }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)

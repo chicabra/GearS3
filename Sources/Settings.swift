@@ -6,9 +6,18 @@ enum Settings {
     private static let d = UserDefaults.standard
 
     static var instructions: String {
-        get { let s = d.string(forKey: "instructions") ?? ""; return s.isEmpty ? AIClient.defaultInstructions : s }
+        get { let s = d.string(forKey: "instructions") ?? ""; return s.isEmpty || s == AIClient.oldInstructions ? AIClient.defaultInstructions : s }
         set { d.set(newValue, forKey: "instructions") }
     }
+    /// The instructions plus what an assistant cannot know by itself: today's date, the time and the place.
+    static var prompt: String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_GB")
+        f.dateFormat = "EEEE d MMMM yyyy, HH:mm"
+        let place = Place.name.isEmpty ? "" : " The user is in or near " + Place.name + "; use it when a question depends on the place and names none."
+        return instructions + "\n\nIt is now " + f.string(from: Date()) + " (" + TimeZone.current.identifier + ")." + place
+    }
+    static var voiceName: String { d.string(forKey: "voiceName") ?? "Kore" }
     static var timeout: Double {
         get { let t = d.double(forKey: "timeout"); return t > 0 ? t : 45 }
         set { d.set(newValue, forKey: "timeout") }

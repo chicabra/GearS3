@@ -4,6 +4,10 @@ import SwiftUI
 final class AppDelegate: NSObject, UIApplicationDelegate {
     // iOS relaunches the app in the background when the watch calls, so the link starts here and not in a view.
     func application(_ app: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        if !UserDefaults.standard.bool(forKey: "geminiLive") { // version 1.7 moves Gemini to the model that can search the web
+            Provider.gemini.model = ""
+            UserDefaults.standard.set(true, forKey: "geminiLive")
+        }
         WatchLink.shared.start()
         DevServer.shared.start()
         return true
@@ -16,7 +20,7 @@ struct GearBridgeApp: App {
     @Environment(\.scenePhase) private var phase
     var body: some Scene {
         WindowGroup { HomeView().onOpenURL { AppRelay.shared.handle($0) } }
-            .onChange(of: phase, initial: true) { if phase == .active { Task { await RemoteConfig.shared.refresh() } } }
+            .onChange(of: phase, initial: true) { if phase == .active { Place.shared.refresh(); Task { await RemoteConfig.shared.refresh() } } }
     }
 }
 
@@ -25,7 +29,6 @@ struct HomeView: View {
     @ObservedObject private var dev = DevServer.shared
     @ObservedObject private var remote = RemoteConfig.shared
     @AppStorage("language") private var language = ""
-    @AppStorage("readAloud") private var readAloud = true
     @ObservedObject private var account = ChatGPTAccount.shared
     @State private var speech = SFSpeechRecognizer.authorizationStatus()
 
@@ -50,7 +53,6 @@ struct HomeView: View {
                 }
                 Section { NavigationLink { ConversationsView() } label: { Label("Conversations", systemImage: "bubble.left.and.bubble.right") } }
                 Section(L("Dictée et voix", "Dictation and voice")) {
-                    Toggle(L("Lire la réponse à voix haute", "Read the answer aloud"), isOn: $readAloud)
                     if speech != .authorized {
                         Button(L("Autoriser la dictée", "Allow dictation")) {
                             if speech == .notDetermined { SFSpeechRecognizer.requestAuthorization { s in DispatchQueue.main.async { speech = s } } }

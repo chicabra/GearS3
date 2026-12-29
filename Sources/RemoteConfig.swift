@@ -30,6 +30,7 @@ final class RemoteConfig: ObservableObject {
         if let text = json["instructions"] as? String { Settings.instructions = text }
         if let seconds = json["timeout"] as? Double { Settings.timeout = seconds }
         if let tokens = json["maxTokens"] as? Int { Settings.maxTokens = tokens }
+        if let voice = json["voice"] as? String { store.set(voice, forKey: "voiceName") }
         for (name, value) in json["tuning"] as? [String: Double] ?? [:] { store.set(value, forKey: "tune." + name) }
         for provider in Provider.allCases {
             if let model = (json["models"] as? [String: String])?[provider.rawValue] { provider.model = model }

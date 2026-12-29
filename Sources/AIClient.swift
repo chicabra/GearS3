@@ -7,7 +7,7 @@ enum Provider: String, CaseIterable, Identifiable {
     var name: String { ["gemini": "Gemini", "claude": "Claude", "chatgpt": "ChatGPT"][rawValue]! }
     var defaultModel: String {
         switch self {
-        case .gemini: return "gemini-flash-latest"
+        case .gemini: return "gemini-4-live"
         case .claude: return "claude-haiku-5-5"
         case .chatgpt: return "chat-latest"
         }
@@ -65,17 +65,38 @@ struct AIError: LocalizedError {
 }
 
 enum AIClient {
-    static let defaultInstructions = "You are answering through a small round smartwatch, and your answer is read aloud. Reply in the language of the question, in one to three short sentences. No markdown, no lists, no emoji."
+    static let defaultInstructions = "You are the user's personal assistant, spoken to from a smartwatch through their phone. Answer as well and as completely as you would in a normal chat, starting with the answer itself; take the room the question needs, without padding. Use Google Search or web search whenever the answer depends on anything current or that may have changed: weather, news, opening hours, prices, sport, people, products. Never guess such facts, and say so if you could not check. Reply in the language of the question. Plain sentences only: no markdown, no lists, no emoji, no web addresses."
+    /// The default of earlier versions, which kept every answer to three sentences.
+    static let oldInstructions = "You are answering through a small round smartwatch, and your answer is read aloud. Reply in the language of the question, in one to three short sentences. No markdown, no lists, no emoji."
 
     private enum Event { case answer(Answer), failed(Error, Int), tick }
 
     /// Asks the chosen model. It can be slow, or stall while a locked iPhone wakes its network, so another try starts after
     /// a few seconds with the next model, or at once after a failure. The first answer wins, so a slow or used-up model
     /// never holds up the watch.
-    static func ask(_ provider: Provider, _ turns: [Turn], note: @escaping @Sendable (String) -> Void = { _ in }) async throws -> Answer {
+    static func ask(_ provider: Provider, _ turns: [Turn], note: @escaping @Sendable (String) -> Void = { _ in }, live: LiveClient.Listener? = nil) async throws -> Answer {
         if provider.usesAccount { return try await ChatGPTAccount.shared.ask(turns) }
         if provider.usesApp { return try await AppRelay.shared.ask(provider, turns) }
-        let models = Array(([provider.model] + provider.fallbackModels.filter { $0 != provider.model }).prefix(5))
+        if provider == .gemini, provider.model.contains("-live") {
+            // The live models search Google for free; the plain ones below only step in if none of them answers.
+            let start = Date()
+            var names = [provider.model]
+            for other in ["gemini-4-live", "gemini-3.8-live", "gemini-3.1-flash-live-preview"] where !names.contains(other) { names.append(other) }
+            for (index, name) in names.enumerated() where Date().timeIntervalSince(start) < 20 {
+                for flat in index == 0 ? [false, true] : [false] {
+                    do {
+                        let text = try await LiveClient.ask(name, turns, flat: flat, live ?? LiveClient.Listener())
+                        note(String(format: "%@%@ %.1fs ok", name, flat ? " flat" : "", Date().timeIntervalSince(start)))
+                        return Answer(text: text, model: name)
+                    } catch {
+                        if Task.isCancelled { throw error }
+                        note(String(format: "%@%@ %.1fs ", name, flat ? " flat" : "", Date().timeIntervalSince(start)) + error.localizedDescription)
+                        if !error.localizedDescription.contains("Unknown name") { break } // only then is the other layout worth trying
+                    }
+                }
+            }
+        }
+        let models = Array((([provider.model] + provider.fallbackModels.filter { $0 != provider.model }).filter { !$0.contains("-live") }).prefix(5))
         let ready = await MainActor.run { Warm.shared.take(provider) }
         let start = Date()
         let result: Result<Answer, Error> = await withTaskGroup(of: Event.self) { group in
@@ -171,14 +192,14 @@ enum AIClient {
         var names: [String]
         if provider == .gemini {
             names = (json["models"] as? [[String: Any]] ?? [])
-                .filter { ($0["supportedGenerationMethods"] as? [String] ?? []).contains("generateContent") }
+                .filter { ($0["supportedGenerationMethods"] as? [String] ?? []).contains { $0 == "generateContent" || $0 == "bidiGenerateContent" } }
                 .compactMap { ($0["name"] as? String)?.replacingOccurrences(of: "models/", with: "") }
                 .filter { $0.hasPrefix("gemini") }
         } else {
             names = (json["data"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
             if provider == .chatgpt { names = names.filter { $0.hasPrefix("gpt") || $0.hasPrefix("chat") } }
         }
-        let notText = ["image", "tts", "audio", "embedding", "live", "realtime", "transcribe", "robotics", "computer", "search", "banana", "instruct"]
+        let notText = ["image", "tts", "audio", "embedding", "translate", "native", "realtime", "transcribe", "robotics", "computer", "search", "banana", "instruct"]
         names = names.filter { name in !notText.contains { name.contains($0) } }
         return Array(Set(names)).sorted { $0.compare($1, options: .numeric) == .orderedDescending }
     }
@@ -220,18 +241,18 @@ enum AIClient {
         case .claude:
             url = URL(string: "https://api.anthropic.com/v1/messages")!
             headers = ["x-api-key": key, "anthropic-version": "2023-06-01"]
-            body = ["model": model, "max_tokens": Settings.maxTokens, "system": Settings.instructions,
+            body = ["model": model, "max_tokens": Settings.maxTokens, "system": Settings.prompt,
                     "messages": turns.map { ["role": $0.fromUser ? "user" : "assistant", "content": $0.text] }]
         case .chatgpt:
             url = URL(string: "https://api.openai.com/v1/chat/completions")!
             headers = ["Authorization": "Bearer " + key]
-            body = ["model": model, "messages": [["role": "system", "content": Settings.instructions]]
+            body = ["model": model, "messages": [["role": "system", "content": Settings.prompt]]
                     + turns.map { ["role": $0.fromUser ? "user" : "assistant", "content": $0.text] }]
         case .gemini:
             guard let u = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent") else { throw AIError(message: "Bad model name") }
             url = u
             headers = ["x-goog-api-key": key]
-            body = ["systemInstruction": ["parts": [["text": Settings.instructions]]],
+            body = ["systemInstruction": ["parts": [["text": Settings.prompt + " You have no internet access right now: if the question needs current facts, say that you cannot check them at the moment."]]],
                     "contents": turns.map { ["role": $0.fromUser ? "user" : "model", "parts": [["text": $0.text]]] as [String: Any] }]
         }
         var request = URLRequest(url: url, timeoutInterval: min(Settings.timeout, 20))
