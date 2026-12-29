@@ -131,7 +131,7 @@ final class DevServer: ObservableObject {
         let link = WatchLink.shared
         switch path {
         case "/":
-            reply(c, id: id, json: ["app": "GearBridge", "needs": "token", "endpoints": ["/health", "/logs", "/state", "/config", "/config (POST)", "/ask", "/say", "/forget", "/restart-link"]])
+            reply(c, id: id, json: ["app": "GearBridge", "needs": "token", "endpoints": ["/health", "/logs", "/state", "/config", "/config (POST)", "/models?provider=", "/test?provider=", "/ask", "/say", "/forget", "/restart-link"]])
         case "/health":
             reply(c, id: id, json: ["ok": true, "version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?", "build": Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?", "ip": ip])
         case "/logs":
@@ -143,6 +143,17 @@ final class DevServer: ObservableObject {
         case "/config":
             Settings.apply(q)
             reply(c, id: id, json: ["ok": true, "config": Settings.snapshot()])
+        case "/models", "/test":
+            guard let p = Provider(rawValue: q["provider"] ?? "") else { return reply(c, id: id, "400 Bad Request", json: ["error": "provider=gemini|claude|chatgpt"]) }
+            Task { @MainActor in
+                do {
+                    if path == "/models" { self.reply(c, id: id, json: ["models": try await AIClient.models(p)]) }
+                    else {
+                        let a = try await AIClient.ask(p, [Turn(fromUser: true, text: q["text"] ?? "Dis bonjour en une phrase.")])
+                        self.reply(c, id: id, json: ["ok": true, "model": a.model, "answer": a.text])
+                    }
+                } catch { self.reply(c, id: id, json: ["ok": false, "error": error.localizedDescription]) }
+            }
         case "/ask":
             guard let text = q["text"], !text.isEmpty else { return reply(c, id: id, "400 Bad Request", json: ["error": "text required"]) }
             link.devAsk(text)

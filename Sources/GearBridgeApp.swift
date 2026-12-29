@@ -109,6 +109,10 @@ struct ProviderView: View {
     @State private var model = ""
     @State private var result = ""
     @State private var busy = false
+    @State private var available: [String] = []
+    @State private var listError: String?
+
+    private var choices: [String] { model.isEmpty || available.contains(model) ? available : [model] + available }
 
     var body: some View {
         Form {
@@ -116,14 +120,25 @@ struct ProviderView: View {
                 SecureField(L("Clé API", "API key"), text: $key).textInputAutocapitalization(.never).autocorrectionDisabled()
                 Link(L("Créer une clé", "Create a key"), destination: provider.keyPage)
             }
-            Section(L("Modèle", "Model")) {
-                TextField(provider.defaultModel, text: $model).textInputAutocapitalization(.never).autocorrectionDisabled()
+            Section {
+                Picker(L("Modèle", "Model"), selection: $model) {
+                    Text(L("Automatique", "Automatic")).tag("")
+                    ForEach(choices, id: \.self) { Text($0).tag($0) }
+                }
+                .pickerStyle(.navigationLink)
+                if let listError { Text(listError).font(.footnote).foregroundStyle(.secondary) }
+            } footer: {
+                Text(L("Automatique convient très bien. Si un modèle est surchargé, l’app passe seule à un autre.", "Automatic works well. If a model is overloaded, the app switches to another by itself."))
             }
             Section {
                 Button(busy ? L("Test en cours…", "Testing…") : L("Enregistrer et tester", "Save and test")) {
                     save(); busy = true; result = ""
                     Task { @MainActor in
-                        do { result = try await AIClient.ask(provider, [Turn(fromUser: true, text: L("Dis bonjour en une phrase.", "Say hello in one sentence."))]) }
+                        await loadModels()
+                        do {
+                            let answer = try await AIClient.ask(provider, [Turn(fromUser: true, text: L("Dis bonjour en une phrase.", "Say hello in one sentence."))])
+                            result = answer.text + "\n(" + answer.model + ")"
+                        }
                         catch { result = error.localizedDescription }
                         busy = false
                     }
@@ -132,8 +147,14 @@ struct ProviderView: View {
             }
         }
         .navigationTitle(provider.name)
-        .onAppear { key = provider.key; model = provider.model == provider.defaultModel ? "" : provider.model }
+        .onAppear { key = provider.key; model = provider.usesDefaultModel ? "" : provider.model }
+        .task { await loadModels() }
         .onDisappear(perform: save)
+    }
+
+    @MainActor private func loadModels() async {
+        guard !provider.key.isEmpty else { return }
+        do { available = try await AIClient.models(provider); listError = nil } catch { listError = error.localizedDescription }
     }
 
     private func save() { provider.key = key; provider.model = model }

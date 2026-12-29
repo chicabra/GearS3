@@ -148,11 +148,12 @@ final class WatchLink: NSObject, ObservableObject {
         background = UIApplication.shared.beginBackgroundTask { [weak self] in self?.endBackground() }
         job = Task { @MainActor [weak self] in
             do {
-                let reply = try await AIClient.ask(provider, turns)
+                let result = try await AIClient.ask(provider, turns)
                 guard let self, !Task.isCancelled else { return }
+                let reply = result.text
                 self.history[provider] = turns + [Turn(fromUser: false, text: reply)]
                 self.answer = reply
-                self.note("\(provider.name) → \(reply.count) " + L("caractères", "characters"))
+                self.note("\(result.model) → \(reply.count) " + L("caractères", "characters"))
                 self.send(Wire.text(.answer, reply, mtu: self.mtu))
                 self.say(reply)
             } catch {
