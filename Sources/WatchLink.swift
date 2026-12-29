@@ -1,0 +1,314 @@
+import Combine
+import CoreBluetooth
+import Speech
+import UIKit
+
+/// Keeps a pending Bluetooth connection to the watch. The watch only advertises while its AI app is open,
+/// so nothing is exchanged the rest of the time. Everything here runs on the main queue.
+final class WatchLink: NSObject, ObservableObject {
+    static let shared = WatchLink()
+
+    enum State { case off, denied, searching, found, waiting, connected, ready }
+    @Published private(set) var state: State = .off
+    @Published private(set) var question = ""
+    @Published private(set) var answer = ""
+    @Published private(set) var log: [String] = []
+    @Published private(set) var isLinked = false
+
+    private var central: CBCentralManager!
+    private var peripheral: CBPeripheralManager!
+    private var watch: CBPeripheral?
+    private var candidate: CBPeripheral?
+    private var tx: CBMutableCharacteristic?
+    private var subscriber: CBCentral?
+    private var writer: UUID?
+    private var queue: [Data] = []
+    private var provider: Provider?
+    private var history: [Provider: [Turn]] = [:]
+    private var pendingQuestion = ""
+    private let dictation = Dictation()
+    private let speaker = Speaker()
+    private var job: Task<Void, Never>?
+    private var background = UIBackgroundTaskIdentifier.invalid
+    private let watchUUID = CBUUID(string: Wire.watchService)
+
+    private var savedID: UUID? {
+        get { UserDefaults.standard.string(forKey: "watch").flatMap(UUID.init) }
+        set { UserDefaults.standard.set(newValue?.uuidString, forKey: "watch"); isLinked = newValue != nil }
+    }
+
+    func start() {
+        guard central == nil else { return }
+        isLinked = savedID != nil
+        central = CBCentralManager(delegate: self, queue: .main, options: [CBCentralManagerOptionRestoreIdentifierKey: "gb.central"])
+        peripheral = CBPeripheralManager(delegate: self, queue: .main, options: [CBPeripheralManagerOptionRestoreIdentifierKey: "gb.peripheral"])
+    }
+
+    func note(_ line: String) {
+        let stamp = Date().formatted(date: .omitted, time: .standard)
+        log.insert(stamp + "  " + line, at: 0)
+        if log.count > 80 { log.removeLast() }
+    }
+
+    // MARK: Finding the watch
+
+    func linkCandidate() {
+        guard let candidate else { return }
+        savedID = candidate.identifier
+        attach(candidate)
+    }
+
+    func forget() {
+        if let watch { central.cancelPeripheralConnection(watch) }
+        watch = nil; savedID = nil; candidate = nil
+        search()
+    }
+
+    private func search() {
+        guard central.state == .poweredOn else { return }
+        if let savedID, let known = central.retrievePeripherals(withIdentifiers: [savedID]).first { attach(known) } else { state = .searching }
+        central.scanForPeripherals(withServices: [watchUUID])
+    }
+
+    private func attach(_ p: CBPeripheral) {
+        watch = p
+        p.delegate = self
+        if p.state == .connected { state = .connected; return }
+        state = .waiting
+        central.connect(p) // never times out: completes when the AI app opens on the watch
+    }
+
+    // MARK: Sending
+
+    private var mtu: Int { min(512, max(20, subscriber?.maximumUpdateValueLength ?? 20)) }
+
+    private func send(_ packets: [Data]) { queue += packets; pump() }
+
+    private func pump() {
+        guard let tx, subscriber != nil else { return }
+        while let next = queue.first {
+            guard peripheral.updateValue(next, for: tx, onSubscribedCentrals: nil) else { return }
+            queue.removeFirst()
+        }
+    }
+
+    private func sendStatus() {
+        guard let provider else { return }
+        var why = ""
+        if provider.key.isEmpty { why = "no_key" } else if SFSpeechRecognizer.authorizationStatus() != .authorized { why = "no_speech" }
+        let size = UInt16(mtu)
+        send([Wire.packet(.status, Data([why.isEmpty ? 1 : 0, UInt8(size & 255), UInt8(size >> 8)]) + Data(why.utf8))])
+        state = why.isEmpty ? .ready : .connected
+        note("\(provider.name): " + (why.isEmpty ? L("prêt", "ready") : why) + ", mtu \(size)")
+    }
+
+    // MARK: Conversation
+
+    private func handle(_ data: Data) {
+        let bytes = [UInt8](data)
+        guard bytes.count >= 2, let type = Wire.FromWatch(rawValue: bytes[0]) else { return }
+        let payload = Data(bytes[2...])
+        switch type {
+        case .select:
+            provider = Provider(rawValue: String(decoding: payload, as: UTF8.self))
+            sendStatus()
+        case .recStart:
+            hush()
+            pendingQuestion = ""; question = ""; answer = ""
+            let language = Settings.language
+            let ok = dictation.start(locale: Locale(identifier: language.isEmpty ? (Locale.preferredLanguages.first ?? "fr-FR") : language)) { [weak self] text, isFinal in
+                guard let self else { return }
+                self.pendingQuestion = text
+                self.question = text
+                self.send(Wire.text(.transcript, text, isFinal: isFinal, mtu: self.mtu))
+                if isFinal { self.note(L("Dictée : ", "Heard: ") + text) }
+            }
+            if !ok { note(L("Dictée indisponible", "Dictation unavailable")); send(Wire.text(.error, L("Dictée indisponible sur l’iPhone", "Dictation unavailable on the iPhone"), mtu: 190)) }
+        case .audio: dictation.append(ADPCM.decode(payload))
+        case .recEnd: dictation.end()
+        case .send: ask()
+        case .discard: dictation.cancel(); hush(); pendingQuestion = ""
+        case .quiet: hush()
+        }
+    }
+
+    private func hush() {
+        job?.cancel(); job = nil
+        speaker.stop()
+        queue.removeAll { $0.first == Wire.ToWatch.voice.rawValue || $0.first == Wire.ToWatch.voiceStart.rawValue }
+        endBackground()
+    }
+
+    private func ask() {
+        guard let provider, !pendingQuestion.isEmpty else { return }
+        hush()
+        let text = pendingQuestion
+        var turns = Array((history[provider] ?? []).suffix(10))
+        turns.append(Turn(fromUser: true, text: text))
+        background = UIApplication.shared.beginBackgroundTask { [weak self] in self?.endBackground() }
+        job = Task { @MainActor [weak self] in
+            do {
+                let reply = try await AIClient.ask(provider, turns)
+                guard let self, !Task.isCancelled else { return }
+                self.history[provider] = turns + [Turn(fromUser: false, text: reply)]
+                self.answer = reply
+                self.note("\(provider.name) → \(reply.count) " + L("caractères", "characters"))
+                self.send(Wire.text(.answer, reply, mtu: self.mtu))
+                self.say(reply)
+            } catch {
+                guard let self, !Task.isCancelled else { return }
+                self.answer = error.localizedDescription
+                self.note(error.localizedDescription)
+                // The watch reads errors from a single packet.
+                self.send([Wire.packet(.error, Data(error.localizedDescription.utf8.prefix(self.mtu - 2)))])
+                self.endBackground()
+            }
+        }
+    }
+
+    private func say(_ text: String) {
+        var codec = ADPCM()
+        var waiting: [Int16] = []
+        let block = max(2, (min(mtu, 244) - 5) * 2)
+        send([Wire.packet(.voiceStart, Data([UInt8(Wire.sampleRate & 255), UInt8(Wire.sampleRate >> 8)]))])
+        speaker.speak(text, { [weak self] samples in
+            waiting += samples
+            var packets: [Data] = []
+            var start = 0
+            while waiting.count - start >= block {
+                packets.append(Wire.packet(.voice, codec.encode(waiting[start..<(start + block)])))
+                start += block
+            }
+            waiting.removeFirst(start)
+            self?.send(packets)
+        }, done: { [weak self] in
+            if !waiting.isEmpty { self?.send([Wire.packet(.voice, codec.encode(waiting[...]))]) }
+            self?.send([Wire.packet(.voiceEnd)])
+            self?.endBackground()
+        })
+    }
+
+    private func endBackground() {
+        guard background != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(background)
+        background = .invalid
+    }
+
+    // MARK: Developer hooks (used by DevServer over WiFi)
+
+    func devState() -> [String: Any] {
+        let names: [State: String] = [.off: "off", .denied: "denied", .searching: "searching", .found: "found", .waiting: "waiting", .connected: "connected", .ready: "ready"]
+        return ["state": names[state] ?? "?", "linked": isLinked, "provider": provider?.rawValue ?? "", "mtu": mtu, "subscribed": subscriber != nil, "question": question, "answer": answer, "log": Array(log.prefix(12))]
+    }
+
+    func devAsk(_ text: String) {
+        pendingQuestion = text
+        question = text
+        if provider == nil { provider = Provider.allCases.first { !$0.key.isEmpty } }
+        note("DEV ask: " + text)
+        ask()
+    }
+
+    func devSay(_ text: String) {
+        answer = text
+        note("DEV say: " + text)
+        send(Wire.text(.answer, text, mtu: mtu))
+        say(text)
+    }
+
+    func restart() {
+        if let watch { central.cancelPeripheralConnection(watch) }
+        watch = nil; subscriber = nil; writer = nil
+        note("DEV restart link")
+        search()
+    }
+}
+
+// MARK: - iPhone connects to the watch
+
+extension WatchLink: CBCentralManagerDelegate, CBPeripheralDelegate {
+    func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
+        if let p = (dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral])?.first(where: { $0.identifier == savedID }) { watch = p; p.delegate = self }
+    }
+
+    func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        switch central.state {
+        case .poweredOn: search()
+        case .unauthorized: state = .denied
+        default: state = .off
+        }
+    }
+
+    func centralManager(_ central: CBCentralManager, didDiscover p: CBPeripheral, advertisementData: [String: Any], rssi: NSNumber) {
+        if savedID == nil {
+            candidate = p; state = .found
+            note(L("Montre trouvée", "Watch found") + " (\(rssi) dBm)")
+        } else if p.identifier == savedID, p.state == .disconnected { attach(p) }
+    }
+
+    func centralManager(_ central: CBCentralManager, didConnect p: CBPeripheral) {
+        state = .connected
+        central.stopScan()
+        note(L("Montre connectée", "Watch connected"))
+    }
+
+    func centralManager(_ central: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
+        note(L("Échec : ", "Failed: ") + (error?.localizedDescription ?? "?"))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.search() }
+    }
+
+    func centralManager(_ central: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
+        note(L("Montre déconnectée", "Watch disconnected"))
+        dictation.cancel(); hush()
+        queue.removeAll(); subscriber = nil; writer = nil; provider = nil
+        search()
+    }
+}
+
+// MARK: - The service the watch talks to
+
+extension WatchLink: CBPeripheralManagerDelegate {
+    func peripheralManager(_ m: CBPeripheralManager, willRestoreState dict: [String: Any]) {
+        let services = dict[CBPeripheralManagerRestoredStateServicesKey] as? [CBMutableService] ?? []
+        for case let c as CBMutableCharacteristic in services.flatMap({ $0.characteristics ?? [] }) where c.uuid == CBUUID(string: Wire.tx) {
+            tx = c
+            subscriber = c.subscribedCentrals?.first
+        }
+    }
+
+    func peripheralManagerDidUpdateState(_ m: CBPeripheralManager) {
+        guard m.state == .poweredOn, tx == nil else { return }
+        let rx = CBMutableCharacteristic(type: CBUUID(string: Wire.rx), properties: [.write, .writeWithoutResponse], value: nil, permissions: [.writeable])
+        let tx = CBMutableCharacteristic(type: CBUUID(string: Wire.tx), properties: [.notify], value: nil, permissions: [.readable])
+        let service = CBMutableService(type: CBUUID(string: Wire.bridgeService), primary: true)
+        service.characteristics = [rx, tx]
+        self.tx = tx
+        m.add(service)
+    }
+
+    func peripheralManager(_ m: CBPeripheralManager, didAdd service: CBService, error: Error?) {
+        if let error { note("GATT: " + error.localizedDescription) }
+    }
+
+    func peripheralManager(_ m: CBPeripheralManager, central: CBCentral, didSubscribeTo characteristic: CBCharacteristic) {
+        guard watch?.state == .connected else { return }
+        subscriber = central
+        if provider != nil { sendStatus() }
+        pump()
+    }
+
+    func peripheralManager(_ m: CBPeripheralManager, central: CBCentral, didUnsubscribeFrom characteristic: CBCharacteristic) {
+        if subscriber?.identifier == central.identifier { subscriber = nil }
+    }
+
+    func peripheralManager(_ m: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
+        guard let first = requests.first else { return }
+        // Only the linked watch may use the bridge (and therefore your API keys).
+        guard watch?.state == .connected, writer == nil || writer == first.central.identifier else { m.respond(to: first, withResult: .writeNotPermitted); return }
+        writer = first.central.identifier
+        m.respond(to: first, withResult: .success)
+        requests.forEach { if let value = $0.value { handle(value) } }
+    }
+
+    func peripheralManagerIsReady(toUpdateSubscribers m: CBPeripheralManager) { pump() }
+}

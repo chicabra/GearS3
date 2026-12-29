@@ -1,0 +1,44 @@
+name: Build IPA
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  ipa:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify audio codec matches the watch
+        run: |
+          mkdir -p /tmp/chk && cp Tools/main.swift Sources/Protocol.swift /tmp/chk/
+          swiftc /tmp/chk/*.swift -o /tmp/chk/run && /tmp/chk/run
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate project
+        run: xcodegen generate
+      - name: Build unsigned .ipa
+        run: |
+          set -o pipefail
+          xcodebuild -project GearBridge.xcodeproj -scheme GearBridge -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" | tee build.log
+          mkdir -p Payload
+          cp -R "build/Build/Products/Release-iphoneos/GearBridge.app" Payload/
+          zip -qry GearBridge.ipa Payload
+          ls -la GearBridge.ipa
+      - name: Publish the .ipa as a Release so it has a stable download URL
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="build-${{ github.run_number }}"
+          gh release create "$TAG" GearBridge.ipa --title "GearBridge $TAG" --notes "Automated unsigned build. Sign with Sideloadly." || \
+          gh release upload "$TAG" GearBridge.ipa --clobber
+          echo "Released $TAG"
+      - name: Also keep as a workflow artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: GearBridge-ipa
+          path: |
+            GearBridge.ipa
+            build.log
