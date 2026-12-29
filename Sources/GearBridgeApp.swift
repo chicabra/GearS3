@@ -25,6 +25,8 @@ struct HomeView: View {
     @ObservedObject private var dev = DevServer.shared
     @ObservedObject private var remote = RemoteConfig.shared
     @AppStorage("language") private var language = ""
+    @AppStorage("readAloud") private var readAloud = true
+    @ObservedObject private var account = ChatGPTAccount.shared
     @State private var speech = SFSpeechRecognizer.authorizationStatus()
 
     var body: some View {
@@ -42,11 +44,13 @@ struct HomeView: View {
                     if link.isLinked { Button(L("Oublier la montre", "Forget the watch"), role: .destructive) { link.forget() } }
                 }
                 Section {
-                    ForEach(Provider.allCases) { p in NavigationLink { ProviderView(provider: p) } label: { ProviderRow(provider: p) } }
+                    ForEach(Provider.allCases) { p in NavigationLink { if p.usesAccount { ChatGPTView() } else { ProviderView(provider: p) } } label: { ProviderRow(provider: p) } }
                 } header: { Text(L("Assistants", "Assistants")) } footer: {
-                    Text(L("Claude et ChatGPT passent par leur app et ton compte. Gemini a besoin d’une clé, gratuite, gardée dans le trousseau de l’iPhone.", "Claude and ChatGPT go through their own app and your account. Gemini needs a free key, kept in the iPhone keychain."))
+                    Text(L("ChatGPT utilise ton abonnement : connecte-toi une fois. Fonctionne aussi iPhone verrouillé.", "ChatGPT uses your subscription: sign in once. Also works with the iPhone locked."))
                 }
-                Section(L("Dictée", "Dictation")) {
+                Section { NavigationLink { ConversationsView() } label: { Label("Conversations", systemImage: "bubble.left.and.bubble.right") } }
+                Section(L("Dictée et voix", "Dictation and voice")) {
+                    Toggle(L("Lire la réponse à voix haute", "Read the answer aloud"), isOn: $readAloud)
                     if speech != .authorized {
                         Button(L("Autoriser la dictée", "Allow dictation")) {
                             if speech == .notDetermined { SFSpeechRecognizer.requestAuthorization { s in DispatchQueue.main.async { speech = s } } }
@@ -109,11 +113,51 @@ struct HomeView: View {
 
 struct ProviderRow: View {
     let provider: Provider
+    @ObservedObject private var account = ChatGPTAccount.shared
     var body: some View {
         HStack {
             Text(provider.name)
             Spacer()
-            Text(provider.usesApp ? (provider.appVerified ? L("Mon compte", "My account") : L("À préparer", "Set up")) : provider.key.isEmpty ? L("Pas de clé", "No key") : L("Clé ajoutée", "Key added")).foregroundStyle(.secondary)
+            Text(provider.usesAccount ? (account.connected ? L("Connecté", "Signed in") : L("À connecter", "Sign in")) : provider.usesApp ? (provider.appVerified ? L("Mon compte", "My account") : L("À préparer", "Set up")) : provider.key.isEmpty ? L("Pas de clé", "No key") : L("Clé ajoutée", "Key added")).foregroundStyle(.secondary)
+        }
+    }
+}
+
+struct ChatGPTView: View {
+    @ObservedObject private var account = ChatGPTAccount.shared
+    @AppStorage("model.chatgpt") private var model = ""
+    @State private var busy = false
+    @State private var result = ""
+
+    var body: some View {
+        Form {
+            if account.connected {
+                Section {
+                    LabeledContent(L("Compte", "Account"), value: account.session.email)
+                    Picker(L("Modèle", "Model"), selection: $model) {
+                        Text(L("Automatique", "Automatic")).tag("")
+                        ForEach(account.models) { Text($0.name).tag($0.id) }
+                    }
+                    Link(L("Voir mon utilisation", "See my usage"), destination: URL(string: "https://chatgpt.com/settings/usage")!)
+                } footer: { Text(L("Utilise ton forfait ChatGPT, sans clé et sans supplément. Les conversations de la montre sont dans Gear Bridge, à la page Conversations.", "Uses your ChatGPT plan, no key and no extra cost. Conversations from the watch are in Gear Bridge, under Conversations.")) }
+                Section { Button(busy ? L("Test en cours…", "Testing…") : L("Tester", "Test")) { run { result = try await account.ask([Turn(fromUser: true, text: L("Dis bonjour en une phrase.", "Say hello in one sentence."))]).text } }.disabled(busy) }
+                Section { Button(L("Se déconnecter", "Sign out"), role: .destructive) { account.signOut(); result = "" } }
+            } else {
+                Section {
+                    Button(busy ? L("Connexion…", "Signing in…") : L("Se connecter avec ChatGPT", "Sign in with ChatGPT")) { run { try await account.signIn(); result = L("Connecté. Ouvre AI sur la montre et choisis ChatGPT.", "Signed in. Open AI on the watch and pick ChatGPT.") } }.disabled(busy)
+                } footer: { Text(L("Le mot de passe se tape sur la page d’OpenAI, jamais ici. Accepte « Utiliser ton forfait ChatGPT ».", "You type the password on OpenAI’s page, never here. Accept “Use your ChatGPT plan”.")) }
+            }
+            if !result.isEmpty { Section { Text(result).textSelection(.enabled) } }
+        }
+        .navigationTitle("ChatGPT")
+        .task { if account.connected, account.models.isEmpty { try? await account.loadModels() } }
+    }
+
+    private func run(_ work: @escaping @MainActor () async throws -> Void) {
+        busy = true; result = ""
+        Task { @MainActor in
+            do { try await work() } catch { result = error.localizedDescription; WatchLink.shared.note("ChatGPT: " + error.localizedDescription) }
+            busy = false
         }
     }
 }

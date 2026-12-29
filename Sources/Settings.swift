@@ -17,6 +17,10 @@ enum Settings {
         get { d.string(forKey: "language") ?? "" }
         set { d.set(newValue, forKey: "language") }
     }
+    static var readAloud: Bool {
+        get { d.object(forKey: "readAloud") as? Bool ?? true }
+        set { d.set(newValue, forKey: "readAloud") }
+    }
     static var maxTokens: Int {
         get { let m = d.integer(forKey: "maxTokens"); return m > 0 ? m : 1024 }
         set { d.set(newValue, forKey: "maxTokens") }
@@ -37,6 +41,7 @@ enum Settings {
         if let s = q["instructions"] as? String { instructions = s }
         if let t = q["timeout"] as? String, let v = Double(t) { timeout = v }
         if let m = q["maxTokens"] as? String, let v = Int(m) { maxTokens = v }
+        if let r = q["readAloud"] as? String { readAloud = r == "true" || r == "1" }
         if let l = q["language"] as? String { language = (l == "iPhone" || l == "auto") ? "" : l }
         for p in Provider.allCases {
             if let m = q["model." + p.rawValue] as? String { p.model = m }

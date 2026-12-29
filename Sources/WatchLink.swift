@@ -28,6 +28,7 @@ final class WatchLink: NSObject, ObservableObject {
     private var queue: [Data] = []
     private var provider: Provider?
     private var history: [Provider: [Turn]] = [:]
+    private var lastTurn: [Provider: Date] = [:]
     private var pendingQuestion = ""
     private let dictation = Dictation()
     private let speaker = Speaker()
@@ -126,7 +127,9 @@ final class WatchLink: NSObject, ObservableObject {
     private func sendStatus() {
         guard let provider else { return }
         var why = ""
-        if provider.usesApp {
+        if provider.usesAccount {
+            if !MainActor.assumeIsolated({ ChatGPTAccount.shared.connected }) { why = L("Connecte ChatGPT dans Gear Bridge", "Connect ChatGPT in Gear Bridge") }
+        } else if provider.usesApp {
             // Unknown codes are shown on the watch as they are, so these are written for reading.
             if !provider.appVerified { why = L("Prépare \(provider.name) dans Gear Bridge", "Set up \(provider.name) in Gear Bridge") }
             else if UIApplication.shared.applicationState != .active { why = L("Ouvre Gear Bridge sur l’iPhone", "Open Gear Bridge on the iPhone") }
@@ -148,6 +151,8 @@ final class WatchLink: NSObject, ObservableObject {
         switch type {
         case .select:
             provider = Provider(rawValue: String(decoding: payload, as: UTF8.self))
+            // Opening an assistant starts a new conversation, unless the last one is only minutes old.
+            if let provider, let last = lastTurn[provider], Date().timeIntervalSince(last) > 300 { history[provider] = nil }
             sendStatus()
         case .recStart:
             hush()
@@ -188,11 +193,13 @@ final class WatchLink: NSObject, ObservableObject {
                 let result = try await AIClient.ask(provider, turns)
                 guard let self, !Task.isCancelled else { return }
                 let reply = result.text
+                Conversations.shared.add(provider, question: text, answer: reply, continuing: turns.count > 1)
+                self.lastTurn[provider] = Date()
                 self.history[provider] = turns + [Turn(fromUser: false, text: reply)]
                 self.answer = reply
                 self.note("\(result.model) → \(reply.count) " + L("caractères", "characters"))
                 self.send(Wire.text(.answer, reply, mtu: self.mtu))
-                self.say(reply)
+                if Settings.readAloud { self.say(reply) } else { self.endBackground() }
             } catch {
                 guard let self, !Task.isCancelled else { return }
                 self.answer = error.localizedDescription
@@ -242,7 +249,7 @@ final class WatchLink: NSObject, ObservableObject {
     func devAsk(_ text: String) {
         pendingQuestion = text
         question = text
-        if provider == nil { provider = Provider.allCases.first { $0.usesApp ? $0.appVerified : !$0.key.isEmpty } }
+        if provider == nil { provider = Provider.allCases.first { p in p.usesAccount ? MainActor.assumeIsolated { ChatGPTAccount.shared.connected } : p.usesApp ? p.appVerified : !p.key.isEmpty } }
         note("DEV ask: " + text)
         ask()
     }

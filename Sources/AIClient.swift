@@ -22,8 +22,10 @@ enum Provider: String, CaseIterable, Identifiable {
         get { Keychain.read(rawValue) }
         nonmutating set { Keychain.write(rawValue, newValue.trimmingCharacters(in: .whitespacesAndNewlines)) }
     }
-    /// Claude and ChatGPT offer an "Ask" action that returns its answer. The Gemini app does not.
-    var supportsApp: Bool { self != .gemini }
+    /// Claude offers an "Ask" action that returns its answer. The Gemini and ChatGPT apps do not.
+    var supportsApp: Bool { self == .claude }
+    /// ChatGPT runs on the signed-in account's plan, never on a key.
+    var usesAccount: Bool { self == .chatgpt }
     var usesApp: Bool {
         get { supportsApp && (UserDefaults.standard.object(forKey: "viaApp." + rawValue) as? Bool ?? key.isEmpty) }
         nonmutating set { UserDefaults.standard.set(newValue, forKey: "viaApp." + rawValue) }
@@ -66,6 +68,7 @@ enum AIClient {
 
     /// Asks the chosen model. If it is busy, waits a moment and tries again, then moves to the next model.
     static func ask(_ provider: Provider, _ turns: [Turn]) async throws -> Answer {
+        if provider.usesAccount { return try await ChatGPTAccount.shared.ask(turns) }
         if provider.usesApp { return try await AppRelay.shared.ask(provider, turns) }
         let models = [provider.model] + provider.fallbackModels.filter { $0 != provider.model }
         var firstError: Error?
@@ -85,6 +88,7 @@ enum AIClient {
 
     /// The text models this key can use, straight from the provider, so no name has to be typed.
     static func models(_ provider: Provider) async throws -> [String] {
+        if provider.usesAccount { try await ChatGPTAccount.shared.loadModels(); return await ChatGPTAccount.shared.models.map(\.id) }
         let url: String, headers: [String: String]
         switch provider {
         case .gemini: url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200"; headers = ["x-goog-api-key": provider.key]
