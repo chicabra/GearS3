@@ -128,7 +128,9 @@ final class ChatGPTAccount: NSObject, ObservableObject {
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         request.httpBody = Data(Self.form(fields).utf8)
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let session = AIClient.freshSession()
+        defer { session.finishTasksAndInvalidate() }
+        let (data, response) = try await session.data(for: request)
         let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard code == 200 else { throw AIError(message: "OpenAI \(code): " + (json["error_description"] as? String ?? Self.errorCode(json)), code: code) }
@@ -140,7 +142,9 @@ final class ChatGPTAccount: NSObject, ObservableObject {
     func loadModels() async throws {
         var request = URLRequest(url: URL(string: Self.resource + "/models")!, timeoutInterval: 20)
         request.setValue("Bearer " + (try await accessToken()), forHTTPHeaderField: "Authorization")
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let session = AIClient.freshSession()
+        defer { session.finishTasksAndInvalidate() }
+        let (data, response) = try await session.data(for: request)
         let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard code == 200 else { throw Self.explain(code, json) }
@@ -176,7 +180,9 @@ final class ChatGPTAccount: NSObject, ObservableObject {
                                    "input": turns.map { ["role": $0.fromUser ? "user" : "assistant", "content": $0.text] }]
         if web { body["tools"] = [["type": "web_search"]] }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let (bytes, response) = try await URLSession.shared.bytes(for: request)
+        let session = AIClient.freshSession()
+        defer { session.finishTasksAndInvalidate() }
+        let (bytes, response) = try await session.bytes(for: request)
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
         var text = ""
         guard code == 200 else {

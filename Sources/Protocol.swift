@@ -9,7 +9,7 @@ enum Wire {
     static let tx = "7B1E0003-6F5A-4C2B-9D3E-53A3C0DE0001"
     static let sampleRate = 16_000
 
-    enum FromWatch: UInt8 { case select = 0x01, recStart, audio, recEnd, send, discard, quiet }
+    enum FromWatch: UInt8 { case select = 0x01, recStart, audio, recEnd, send, discard, quiet, ping }
     enum ToWatch: UInt8 { case status = 0x81, transcript, answer, voiceStart, voice, voiceEnd, error = 0x8F }
 
     static func packet(_ type: ToWatch, flags: UInt8 = 1, _ payload: Data = Data()) -> Data {

@@ -79,7 +79,7 @@ final class Speaker {
         let utterance = AVSpeechUtterance(string: text)
         let guess = NLLanguageRecognizer.dominantLanguage(for: text)?.rawValue
         let preferred = Locale.preferredLanguages.first ?? "fr-FR"
-        utterance.voice = AVSpeechSynthesisVoice(language: guess.map { preferred.hasPrefix($0) ? preferred : $0 } ?? preferred)
+        utterance.voice = Speaker.bestVoice(guess.map { preferred.hasPrefix($0) ? preferred : $0 } ?? preferred)
         let target = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: Double(Wire.sampleRate), channels: 1, interleaved: true)!
         var converter: AVAudioConverter?
         var ended = false
@@ -106,6 +106,16 @@ final class Speaker {
                 if last { ended = true; done() } else if !samples.isEmpty { out(samples) }
             }
         }
+    }
+
+    /// The most natural voice installed on the iPhone for this language: Premium, then Enhanced, then the built-in one.
+    static func bestVoice(_ language: String) -> AVSpeechSynthesisVoice? {
+        let standard = AVSpeechSynthesisVoice(language: language)
+        let wanted = standard?.language ?? language
+        let better = AVSpeechSynthesisVoice.speechVoices()
+            .filter { $0.quality.rawValue > AVSpeechSynthesisVoiceQuality.default.rawValue && $0.language.prefix(2) == wanted.prefix(2) && !$0.voiceTraits.contains(.isNoveltyVoice) }
+            .max { ($0.quality.rawValue, $0.language == wanted ? 1 : 0) < ($1.quality.rawValue, $1.language == wanted ? 1 : 0) }
+        return better ?? standard
     }
 
     func stop() { synth?.stopSpeaking(at: .immediate); synth = nil }

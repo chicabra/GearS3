@@ -113,10 +113,19 @@ enum AIClient {
         return Array(Set(names)).sorted { $0.compare($1, options: .numeric) == .orderedDescending }
     }
 
+    /// A new connection every time. iOS freezes the app between questions, and a connection kept from before is dead
+    /// by then: the question would wait on it until the time limit.
+    static func freshSession() -> URLSession { URLSession(configuration: .ephemeral) }
+
     private static func send(_ request: URLRequest, _ provider: Provider) async throws -> [String: Any] {
         let data: Data, response: URLResponse
-        do { (data, response) = try await URLSession.shared.data(for: request) }
+        let session = freshSession()
+        defer { session.finishTasksAndInvalidate() }
+        do { (data, response) = try await session.data(for: request) }
         catch let error as URLError where error.code == .timedOut { throw AIError(message: provider.name + ": " + L("pas de réponse", "no answer"), code: 408) }
+        catch let error as URLError where [.networkConnectionLost, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed, .notConnectedToInternet].contains(error.code) {
+            throw AIError(message: L("iPhone sans Internet", "iPhone has no internet"), code: 408)
+        }
         let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard code == 200 else {
@@ -155,7 +164,7 @@ enum AIClient {
             body = ["systemInstruction": ["parts": [["text": Settings.instructions]]],
                     "contents": turns.map { ["role": $0.fromUser ? "user" : "model", "parts": [["text": $0.text]]] as [String: Any] }]
         }
-        var request = URLRequest(url: url, timeoutInterval: Settings.timeout)
+        var request = URLRequest(url: url, timeoutInterval: min(Settings.timeout, 15))
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         headers.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }

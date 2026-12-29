@@ -33,6 +33,7 @@ final class WatchLink: NSObject, ObservableObject {
     private let dictation = Dictation()
     private let speaker = Speaker()
     private var job: Task<Void, Never>?
+    private var asking = false
     private var background = UIBackgroundTaskIdentifier.invalid
     private let watchUUID = CBUUID(string: Wire.watchService)
 
@@ -76,6 +77,7 @@ final class WatchLink: NSObject, ObservableObject {
         // differently from what we expect. Once linked, the filter lets iOS keep searching in the background.
         wideScan = savedID == nil
         nearby = [:]
+        if watch?.state == .connected { central.stopScan(); return } // restored by iOS with the link still open
         central.scanForPeripherals(withServices: wideScan ? nil : [watchUUID])
         if wideScan { note(L("Recherche large", "Wide search")); lookAmongConnected() }
     }
@@ -168,14 +170,16 @@ final class WatchLink: NSObject, ObservableObject {
             if !ok { note(L("Dictée indisponible", "Dictation unavailable")); send(Wire.text(.error, L("Dictée indisponible sur l’iPhone", "Dictation unavailable on the iPhone"), mtu: 190)) }
         case .audio: dictation.append(ADPCM.decode(payload))
         case .recEnd: dictation.end()
-        case .send: ask()
+        // The watch asks again when it has waited a while; a question already on its way is retried by AIClient.
+        case .send: if !asking { ask() }
+        case .ping: break // only keeps iOS from freezing the app while an answer is on its way
         case .discard: dictation.cancel(); hush(); pendingQuestion = ""
         case .quiet: hush()
         }
     }
 
     private func hush() {
-        job?.cancel(); job = nil
+        job?.cancel(); job = nil; asking = false
         speaker.stop()
         queue.removeAll { $0.first == Wire.ToWatch.voice.rawValue || $0.first == Wire.ToWatch.voiceStart.rawValue }
         endBackground()
@@ -188,10 +192,12 @@ final class WatchLink: NSObject, ObservableObject {
         var turns = Array((history[provider] ?? []).suffix(10))
         turns.append(Turn(fromUser: true, text: text))
         background = UIApplication.shared.beginBackgroundTask { [weak self] in self?.endBackground() }
+        asking = true
         job = Task { @MainActor [weak self] in
             do {
                 let result = try await AIClient.ask(provider, turns)
                 guard let self, !Task.isCancelled else { return }
+                self.asking = false
                 let reply = result.text
                 Conversations.shared.add(provider, question: text, answer: reply, continuing: turns.count > 1)
                 self.lastTurn[provider] = Date()
@@ -202,6 +208,7 @@ final class WatchLink: NSObject, ObservableObject {
                 if Settings.readAloud { self.say(reply) } else { self.endBackground() }
             } catch {
                 guard let self, !Task.isCancelled else { return }
+                self.asking = false
                 self.answer = error.localizedDescription
                 self.note(error.localizedDescription)
                 // The watch reads errors from a single packet.
