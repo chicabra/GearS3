@@ -2,6 +2,7 @@ name: Build IPA
 on: [push, workflow_dispatch]
 permissions:
   contents: write
+concurrency: { group: build, cancel-in-progress: true }
 jobs:
   ipa:
     runs-on: macos-26-intel  # separate pool from the often-full arm64 one
