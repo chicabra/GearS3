@@ -5,7 +5,7 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "1.1"
+    MARKETING_VERSION: "1.2"
     CURRENT_PROJECT_VERSION: "1"
     TARGETED_DEVICE_FAMILY: "1"
 targets:
@@ -25,6 +25,7 @@ targets:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         CFBundleLocalizations: [fr, en]
         UILaunchScreen: {}
+        CFBundleURLTypes: [{ CFBundleURLName: fr.julien.gearbridge, CFBundleURLSchemes: [gearbridge] }]
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         UIBackgroundModes: [bluetooth-central, bluetooth-peripheral]
         NSBluetoothAlwaysUsageDescription: Gear Bridge relie ta Gear S3 à l’iPhone en Bluetooth.

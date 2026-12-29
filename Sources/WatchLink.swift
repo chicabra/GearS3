@@ -95,7 +95,13 @@ final class WatchLink: NSObject, ObservableObject {
     private func sendStatus() {
         guard let provider else { return }
         var why = ""
-        if provider.key.isEmpty { why = "no_key" } else if SFSpeechRecognizer.authorizationStatus() != .authorized { why = "no_speech" }
+        if provider.usesApp {
+            // Unknown codes are shown on the watch as they are, so these are written for reading.
+            if !provider.appVerified { why = L("Prépare \(provider.name) dans Gear Bridge", "Set up \(provider.name) in Gear Bridge") }
+            else if UIApplication.shared.applicationState != .active { why = L("Ouvre Gear Bridge sur l’iPhone", "Open Gear Bridge on the iPhone") }
+            UIApplication.shared.isIdleTimerDisabled = why.isEmpty
+        } else if provider.key.isEmpty { why = "no_key" }
+        if !why.isEmpty {} else if SFSpeechRecognizer.authorizationStatus() != .authorized { why = "no_speech" }
         let size = UInt16(mtu)
         send([Wire.packet(.status, Data([why.isEmpty ? 1 : 0, UInt8(size & 255), UInt8(size >> 8)]) + Data(why.utf8))])
         state = why.isEmpty ? .ready : .connected
@@ -205,7 +211,7 @@ final class WatchLink: NSObject, ObservableObject {
     func devAsk(_ text: String) {
         pendingQuestion = text
         question = text
-        if provider == nil { provider = Provider.allCases.first { !$0.key.isEmpty } }
+        if provider == nil { provider = Provider.allCases.first { $0.usesApp ? $0.appVerified : !$0.key.isEmpty } }
         note("DEV ask: " + text)
         ask()
     }
@@ -262,6 +268,7 @@ extension WatchLink: CBCentralManagerDelegate, CBPeripheralDelegate {
         note(L("Montre déconnectée", "Watch disconnected"))
         dictation.cancel(); hush()
         queue.removeAll(); subscriber = nil; writer = nil; provider = nil
+        UIApplication.shared.isIdleTimerDisabled = false
         search()
     }
 }

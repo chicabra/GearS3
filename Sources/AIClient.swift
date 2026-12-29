@@ -22,8 +22,20 @@ enum Provider: String, CaseIterable, Identifiable {
         get { Keychain.read(rawValue) }
         nonmutating set { Keychain.write(rawValue, newValue.trimmingCharacters(in: .whitespacesAndNewlines)) }
     }
+    /// Claude and ChatGPT offer an "Ask" action that returns its answer. The Gemini app does not.
+    var supportsApp: Bool { self != .gemini }
+    var usesApp: Bool {
+        get { supportsApp && (UserDefaults.standard.object(forKey: "viaApp." + rawValue) as? Bool ?? key.isEmpty) }
+        nonmutating set { UserDefaults.standard.set(newValue, forKey: "viaApp." + rawValue) }
+    }
+    var appVerified: Bool {
+        get { UserDefaults.standard.bool(forKey: "appVerified." + rawValue) }
+        nonmutating set { UserDefaults.standard.set(newValue, forKey: "appVerified." + rawValue) }
+    }
+    var shortcutName: String { "Gear " + name }
     /// Tried in order when the chosen model is overloaded.
     var fallbackModels: [String] {
+        if let list = UserDefaults.standard.stringArray(forKey: "fallback." + rawValue) { return list }
         switch self {
         case .gemini: return ["gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.8-flash"]
         case .claude: return ["claude-sonnet-5-6"]
@@ -54,6 +66,7 @@ enum AIClient {
 
     /// Asks the chosen model. If it is busy, waits a moment and tries again, then moves to the next model.
     static func ask(_ provider: Provider, _ turns: [Turn]) async throws -> Answer {
+        if provider.usesApp { return try await AppRelay.shared.ask(provider, turns) }
         let models = [provider.model] + provider.fallbackModels.filter { $0 != provider.model }
         var firstError: Error?
         for (index, model) in models.enumerated() {

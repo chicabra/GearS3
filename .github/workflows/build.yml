@@ -1,5 +1,8 @@
 name: Build IPA
-on: [push, workflow_dispatch]
+on:
+  workflow_dispatch:
+  push:
+    paths-ignore: [remote.json, "**.md", "Tools/mac/**"]
 permissions:
   contents: write
 concurrency: { group: build, cancel-in-progress: true }
@@ -17,6 +20,7 @@ jobs:
         run: brew install xcodegen
       - name: Generate project
         run: |
+          sed -i "" "s/CURRENT_PROJECT_VERSION: .*/CURRENT_PROJECT_VERSION: \"${{ github.run_number }}\"/" project.yml
           xcodegen generate
           echo "build-${{ github.run_number }} $(git log -1 --format=%s)" > VERSION
           zip -qry GearBridge-project.zip GearBridge.xcodeproj Info.plist Sources VERSION

@@ -13,18 +13,28 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 @main
 struct GearBridgeApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var delegate
-    var body: some Scene { WindowGroup { HomeView() } }
+    @Environment(\.scenePhase) private var phase
+    var body: some Scene {
+        WindowGroup { HomeView().onOpenURL { AppRelay.shared.handle($0) } }
+            .onChange(of: phase, initial: true) { if phase == .active { Task { await RemoteConfig.shared.refresh() } } }
+    }
 }
 
 struct HomeView: View {
     @ObservedObject private var link = WatchLink.shared
     @ObservedObject private var dev = DevServer.shared
+    @ObservedObject private var remote = RemoteConfig.shared
     @AppStorage("language") private var language = ""
     @State private var speech = SFSpeechRecognizer.authorizationStatus()
 
     var body: some View {
         NavigationStack {
             List {
+                if let build = remote.newerBuild {
+                    Section {
+                        Label(L("Version \(build) disponible (tu as la \(RemoteConfig.build))", "Build \(build) available (you have \(RemoteConfig.build))"), systemImage: "arrow.down.circle")
+                    } footer: { Text(L("Lance « Install GearBridge » sur le Mac.", "Run “Install GearBridge” on the Mac.")) }
+                }
                 Section(L("Montre", "Watch")) {
                     Label(status.0, systemImage: status.1).font(.headline)
                     Text(status.2).font(.subheadline).foregroundStyle(.secondary)
@@ -34,7 +44,7 @@ struct HomeView: View {
                 Section {
                     ForEach(Provider.allCases) { p in NavigationLink { ProviderView(provider: p) } label: { ProviderRow(provider: p) } }
                 } header: { Text(L("Assistants", "Assistants")) } footer: {
-                    Text(L("Chaque assistant utilise ta propre clé API, gardée dans le trousseau de l’iPhone.", "Each assistant uses your own API key, kept in the iPhone keychain."))
+                    Text(L("Claude et ChatGPT passent par leur app et ton compte. Gemini a besoin d’une clé, gratuite, gardée dans le trousseau de l’iPhone.", "Claude and ChatGPT go through their own app and your account. Gemini needs a free key, kept in the iPhone keychain."))
                 }
                 Section(L("Dictée", "Dictation")) {
                     if speech != .authorized {
@@ -98,7 +108,7 @@ struct ProviderRow: View {
         HStack {
             Text(provider.name)
             Spacer()
-            Text(provider.key.isEmpty ? L("Pas de clé", "No key") : L("Clé ajoutée", "Key added")).foregroundStyle(.secondary)
+            Text(provider.usesApp ? (provider.appVerified ? L("Mon compte", "My account") : L("À préparer", "Set up")) : provider.key.isEmpty ? L("Pas de clé", "No key") : L("Clé ajoutée", "Key added")).foregroundStyle(.secondary)
         }
     }
 }
@@ -111,11 +121,43 @@ struct ProviderView: View {
     @State private var busy = false
     @State private var available: [String] = []
     @State private var listError: String?
+    @State private var viaApp = false
 
     private var choices: [String] { model.isEmpty || available.contains(model) ? available : [model] + available }
 
     var body: some View {
         Form {
+            if provider.supportsApp {
+                Picker(L("Connexion", "Connection"), selection: $viaApp) {
+                    Text(L("Mon compte", "My account")).tag(true)
+                    Text(L("Clé API", "API key")).tag(false)
+                }.pickerStyle(.segmented)
+            }
+            if viaApp { appSteps } else { keySections }
+            Section {
+                Button(busy ? L("Test en cours…", "Testing…") : L("Enregistrer et tester", "Save and test")) {
+                    save(); busy = true; result = ""
+                    Task { @MainActor in
+                        await loadModels()
+                        do {
+                            let answer = try await AIClient.ask(provider, [Turn(fromUser: true, text: L("Dis bonjour en une phrase.", "Say hello in one sentence."))])
+                            result = answer.text + "\n(" + answer.model + ")"
+                        }
+                        catch { result = error.localizedDescription }
+                        busy = false
+                    }
+                }.disabled(busy || (!viaApp && key.isEmpty))
+                if !result.isEmpty { Text(result) }
+            }
+        }
+        .navigationTitle(provider.name)
+        .onAppear { viaApp = provider.usesApp; key = provider.key; model = provider.usesDefaultModel ? "" : provider.model }
+        .task { await loadModels() }
+        .onChange(of: model) { save() } // before the list screen closes and onAppear reloads the saved value
+        .onDisappear(perform: save)
+    }
+
+    @ViewBuilder private var keySections: some View {
             Section {
                 SecureField(L("Clé API", "API key"), text: $key).textInputAutocapitalization(.never).autocorrectionDisabled()
                 Link(L("Créer une clé", "Create a key"), destination: provider.keyPage)
@@ -130,35 +172,27 @@ struct ProviderView: View {
             } footer: {
                 Text(L("Automatique convient très bien. Si un modèle est surchargé, l’app passe seule à un autre.", "Automatic works well. If a model is overloaded, the app switches to another by itself."))
             }
-            Section {
-                Button(busy ? L("Test en cours…", "Testing…") : L("Enregistrer et tester", "Save and test")) {
-                    save(); busy = true; result = ""
-                    Task { @MainActor in
-                        await loadModels()
-                        do {
-                            let answer = try await AIClient.ask(provider, [Turn(fromUser: true, text: L("Dis bonjour en une phrase.", "Say hello in one sentence."))])
-                            result = answer.text + "\n(" + answer.model + ")"
-                        }
-                        catch { result = error.localizedDescription }
-                        busy = false
-                    }
-                }.disabled(busy || key.isEmpty)
-                if !result.isEmpty { Text(result) }
-            }
+    }
+
+    private var appSteps: some View {
+        Section {
+            Text(L("1. Installe l’app \(provider.name) et connecte-toi.", "1. Install the \(provider.name) app and sign in."))
+            Text(L("2. Dans Raccourcis, crée un raccourci et ajoute l’action « Ask \(provider.name) » de l’app \(provider.name). Dans son champ de message, choisis la variable « Entrée du raccourci ».", "2. In Shortcuts, make a shortcut and add the “Ask \(provider.name)” action from the \(provider.name) app. In its message field, choose the “Shortcut Input” variable."))
+            Text(L("3. Ajoute l’action « Arrêter et renvoyer » (Stop and Output) avec la réponse de \(provider.name).", "3. Add “Stop and Output” with \(provider.name)’s reply."))
+            Text(L("4. Nomme-le exactement : \(provider.shortcutName)", "4. Name it exactly: \(provider.shortcutName)")).fontWeight(.medium)
+            Button(L("Copier le nom", "Copy the name")) { UIPasteboard.general.string = provider.shortcutName }
+            Button(L("Ouvrir Raccourcis", "Open Shortcuts")) { UIApplication.shared.open(URL(string: "shortcuts://create-shortcut")!) }
+        } footer: {
+            Text(L("Sans clé, avec ton abonnement. iOS exige que Gear Bridge soit ouvert et l’iPhone déverrouillé pendant que tu parles à la montre.", "No key, on your own plan. iOS requires Gear Bridge open and the iPhone unlocked while you talk to the watch."))
         }
-        .navigationTitle(provider.name)
-        .onAppear { key = provider.key; model = provider.usesDefaultModel ? "" : provider.model }
-        .task { await loadModels() }
-        .onChange(of: model) { save() } // before the list screen closes and onAppear reloads the saved value
-        .onDisappear(perform: save)
     }
 
     @MainActor private func loadModels() async {
-        guard !provider.key.isEmpty else { return }
+        guard !provider.usesApp, !provider.key.isEmpty else { return }
         do { available = try await AIClient.models(provider); listError = nil } catch { listError = error.localizedDescription }
     }
 
-    private func save() { provider.key = key; provider.model = model }
+    private func save() { provider.usesApp = viaApp; provider.key = key; provider.model = model }
 }
 
 struct AdvancedView: View {
