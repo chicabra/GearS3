@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 enum Provider: String, CaseIterable, Identifiable {
     case gemini, claude, chatgpt
@@ -66,24 +67,92 @@ struct AIError: LocalizedError {
 enum AIClient {
     static let defaultInstructions = "You are answering through a small round smartwatch, and your answer is read aloud. Reply in the language of the question, in one to three short sentences. No markdown, no lists, no emoji."
 
-    /// Asks the chosen model. If it is busy, waits a moment and tries again, then moves to the next model.
-    static func ask(_ provider: Provider, _ turns: [Turn]) async throws -> Answer {
+    private enum Event { case answer(Answer), failed(Error, Int), tick }
+
+    /// Asks the chosen model. An attempt can stall while a locked iPhone wakes its network, so another one starts after
+    /// four seconds, or at once after a failure, moving on to the next models. The first answer wins.
+    static func ask(_ provider: Provider, _ turns: [Turn], note: @escaping @Sendable (String) -> Void = { _ in }) async throws -> Answer {
         if provider.usesAccount { return try await ChatGPTAccount.shared.ask(turns) }
         if provider.usesApp { return try await AppRelay.shared.ask(provider, turns) }
-        let models = [provider.model] + provider.fallbackModels.filter { $0 != provider.model }
-        var firstError: Error?
-        for (index, model) in models.enumerated() {
-            for attempt in 0..<(index == 0 ? 2 : 1) {
-                do { return Answer(text: try await askOnce(provider, model, turns), model: model) }
-                catch let error as AIError {
-                    // A wrong model name or key must be reported, not hidden behind another model.
-                    if index == 0 && !error.isTemporary { throw error }
-                    if firstError == nil { firstError = error }
-                    if attempt == 0 && index == 0 { try await Task.sleep(nanoseconds: UInt64.random(in: 900_000_000...1_400_000_000)) }
+        let models = Array(([provider.model, provider.model] + provider.fallbackModels.filter { $0 != provider.model }).prefix(5))
+        let ready = await MainActor.run { Warm.shared.take(provider) }
+        let start = Date()
+        let result: Result<Answer, Error> = await withTaskGroup(of: Event.self) { group in
+            func attempt(_ index: Int, after delay: Double = 0) {
+                let model = models[index]
+                let session = index == 0 ? ready : nil
+                group.addTask {
+                    if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
+                    let began = Date().timeIntervalSince(start)
+                    func report(_ what: String) { note(String(format: "try %d %@%@ %.1f-%.1fs ", index + 1, model, session == nil ? "" : " warm", began, Date().timeIntervalSince(start)) + what) }
+                    do {
+                        let text = try await askOnce(provider, model, turns, session)
+                        report("ok")
+                        return .answer(Answer(text: text, model: model))
+                    } catch {
+                        if !Task.isCancelled { report(String(error.localizedDescription.prefix(90))) }
+                        return .failed(error, index)
+                    }
                 }
             }
+            func timer() { group.addTask { try? await Task.sleep(nanoseconds: 4_000_000_000); return .tick } }
+            var next = 1, running = 1
+            var firstError: Error?
+            attempt(0)
+            timer()
+            while let event = await group.next() {
+                switch event {
+                case .answer(let answer):
+                    group.cancelAll()
+                    return .success(answer)
+                case .tick:
+                    if next < models.count { attempt(next); next += 1; running += 1; timer() }
+                case .failed(let error, let index):
+                    running -= 1
+                    if firstError == nil { firstError = error }
+                    // A wrong model name or key must be reported, not hidden behind another model.
+                    if index == 0, let known = error as? AIError, !known.isTemporary { group.cancelAll(); return .failure(error) }
+                    if next < models.count { attempt(next, after: 0.4); next += 1; running += 1 }
+                    else if running == 0 { group.cancelAll(); return .failure(firstError ?? error) }
+                }
+            }
+            return .failure(firstError ?? AIError(message: provider.name + ": ?"))
         }
-        throw firstError ?? AIError(message: provider.name + ": ?")
+        return try result.get()
+    }
+
+    /// Opens a connection as soon as an assistant is chosen on the watch, so the network is awake before the question comes.
+    @MainActor final class Warm {
+        static let shared = Warm()
+        private var session: URLSession?
+        private var provider: Provider?
+        private var date = Date.distantPast
+        private var busy = false
+
+        func up(_ provider: Provider, note: @escaping (String) -> Void) {
+            guard provider == .gemini, !provider.key.isEmpty, !busy, session == nil || Date().timeIntervalSince(date) > 25 else { return }
+            busy = true
+            let fresh = AIClient.freshSession(), start = Date()
+            let time = UIApplication.shared.beginBackgroundTask()
+            Task { @MainActor in
+                var request = URLRequest(url: URL(string: "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1")!, timeoutInterval: 10)
+                request.setValue(provider.key, forHTTPHeaderField: "x-goog-api-key")
+                var works = false
+                for _ in 0..<2 where !works { works = (try? await fresh.data(for: request)) != nil }
+                note(String(format: "warm-up %@ %.1fs", works ? "ok" : "failed", Date().timeIntervalSince(start)))
+                if works { self.session?.finishTasksAndInvalidate(); self.session = fresh; self.provider = provider; self.date = Date() } else { fresh.invalidateAndCancel() }
+                self.busy = false
+                UIApplication.shared.endBackgroundTask(time)
+            }
+        }
+
+        /// Hands over the open connection if it is recent enough to still be alive.
+        func take(_ wanted: Provider) -> URLSession? {
+            defer { session = nil }
+            if provider == wanted, Date().timeIntervalSince(date) < 45 { return session }
+            session?.invalidateAndCancel()
+            return nil
+        }
     }
 
     /// The text models this key can use, straight from the provider, so no name has to be typed.
@@ -117,9 +186,9 @@ enum AIClient {
     /// by then: the question would wait on it until the time limit.
     static func freshSession() -> URLSession { URLSession(configuration: .ephemeral) }
 
-    private static func send(_ request: URLRequest, _ provider: Provider) async throws -> [String: Any] {
+    private static func send(_ request: URLRequest, _ provider: Provider, _ open: URLSession? = nil) async throws -> [String: Any] {
         let data: Data, response: URLResponse
-        let session = freshSession()
+        let session = open ?? freshSession()
         defer { session.finishTasksAndInvalidate() }
         do { (data, response) = try await session.data(for: request) }
         catch let error as URLError where error.code == .timedOut { throw AIError(message: provider.name + ": " + L("pas de réponse", "no answer"), code: 408) }
@@ -143,7 +212,7 @@ enum AIClient {
         return json
     }
 
-    private static func askOnce(_ provider: Provider, _ model: String, _ turns: [Turn]) async throws -> String {
+    private static func askOnce(_ provider: Provider, _ model: String, _ turns: [Turn], _ session: URLSession?) async throws -> String {
         let key = provider.key
         var url: URL, headers: [String: String], body: [String: Any]
         switch provider {
@@ -164,13 +233,13 @@ enum AIClient {
             body = ["systemInstruction": ["parts": [["text": Settings.instructions]]],
                     "contents": turns.map { ["role": $0.fromUser ? "user" : "model", "parts": [["text": $0.text]]] as [String: Any] }]
         }
-        var request = URLRequest(url: url, timeoutInterval: min(Settings.timeout, 15))
+        var request = URLRequest(url: url, timeoutInterval: min(Settings.timeout, 20))
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         headers.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let json = try await send(request, provider)
+        let json = try await send(request, provider, session)
         let answer: String
         switch provider {
         case .claude:

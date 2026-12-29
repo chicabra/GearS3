@@ -156,7 +156,9 @@ final class WatchLink: NSObject, ObservableObject {
             // Opening an assistant starts a new conversation, unless the last one is only minutes old.
             if let provider, let last = lastTurn[provider], Date().timeIntervalSince(last) > 300 { history[provider] = nil }
             sendStatus()
+            warmUp()
         case .recStart:
+            warmUp()
             hush()
             pendingQuestion = ""; question = ""; answer = ""
             let language = Settings.language
@@ -178,6 +180,17 @@ final class WatchLink: NSObject, ObservableObject {
         }
     }
 
+    /// Timings shown in the app's log and written to the watch's own log, so a slow answer can be explained afterwards.
+    private func trace(_ line: String) {
+        note(line)
+        send([Wire.packet(.trace, Data(line.utf8.prefix(mtu - 2)))])
+    }
+
+    private func warmUp() {
+        guard let provider else { return }
+        MainActor.assumeIsolated { AIClient.Warm.shared.up(provider) { [weak self] in self?.trace($0) } }
+    }
+
     private func hush() {
         job?.cancel(); job = nil; asking = false
         speaker.stop()
@@ -195,7 +208,7 @@ final class WatchLink: NSObject, ObservableObject {
         asking = true
         job = Task { @MainActor [weak self] in
             do {
-                let result = try await AIClient.ask(provider, turns)
+                let result = try await AIClient.ask(provider, turns) { line in DispatchQueue.main.async { WatchLink.shared.trace(line) } }
                 guard let self, !Task.isCancelled else { return }
                 self.asking = false
                 let reply = result.text
