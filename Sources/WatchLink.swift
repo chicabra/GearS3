@@ -14,6 +14,9 @@ final class WatchLink: NSObject, ObservableObject {
     @Published private(set) var answer = ""
     @Published private(set) var log: [String] = []
     @Published private(set) var isLinked = false
+    /// Everything Bluetooth shows while no watch is linked, to tell "the watch is silent" from "the app ignores it".
+    @Published private(set) var nearby: [UUID: String] = [:]
+    private var wideScan = false
 
     private var central: CBCentralManager!
     private var peripheral: CBPeripheralManager!
@@ -54,6 +57,7 @@ final class WatchLink: NSObject, ObservableObject {
 
     func linkCandidate() {
         guard let candidate else { return }
+        central.stopScan(); wideScan = false; nearby = [:]
         savedID = candidate.identifier
         attach(candidate)
     }
@@ -67,8 +71,35 @@ final class WatchLink: NSObject, ObservableObject {
     private func search() {
         guard central.state == .poweredOn else { return }
         if let savedID, let known = central.retrievePeripherals(withIdentifiers: [savedID]).first { attach(known) } else { state = .searching }
-        central.scanForPeripherals(withServices: [watchUUID])
+        // Until a watch is linked, look at every device: a filtered scan stays silent if the watch announces itself
+        // differently from what we expect. Once linked, the filter lets iOS keep searching in the background.
+        wideScan = savedID == nil
+        nearby = [:]
+        central.scanForPeripherals(withServices: wideScan ? nil : [watchUUID])
+        if wideScan { note(L("Recherche large", "Wide search")); lookAmongConnected() }
     }
+
+    /// iOS hides devices that are already connected to it from scans, so ask for those separately.
+    private func lookAmongConnected() {
+        guard central.state == .poweredOn, savedID == nil else { return }
+        let common = ["1800", "1801", "180A", "180F", "1805", "1812", "180D"].map { CBUUID(string: $0) }
+        for p in central.retrieveConnectedPeripherals(withServices: common + [watchUUID]) {
+            let name = p.name ?? "?"
+            if nearby[p.identifier] == nil { note(L("Déjà connecté à l’iPhone : ", "Already connected to the iPhone: ") + name) }
+            nearby[p.identifier] = name + L(", déjà connecté", ", already connected")
+            if name.localizedCaseInsensitiveContains("gear") { offer(p, name) }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in self?.lookAmongConnected() }
+    }
+
+    private func offer(_ p: CBPeripheral, _ how: String) {
+        guard candidate?.identifier != p.identifier else { return }
+        candidate = p; state = .found
+        note(L("Montre trouvée : ", "Watch found: ") + how)
+    }
+
+    /// Same 128-bit identifier with its bytes in the opposite order, a common mix-up in Bluetooth stacks.
+    private var reversedUUID: CBUUID { CBUUID(data: Data(watchUUID.data.reversed())) }
 
     private func attach(_ p: CBPeripheral) {
         watch = p
@@ -205,7 +236,7 @@ final class WatchLink: NSObject, ObservableObject {
 
     func devState() -> [String: Any] {
         let names: [State: String] = [.off: "off", .denied: "denied", .searching: "searching", .found: "found", .waiting: "waiting", .connected: "connected", .ready: "ready"]
-        return ["state": names[state] ?? "?", "linked": isLinked, "provider": provider?.rawValue ?? "", "mtu": mtu, "subscribed": subscriber != nil, "question": question, "answer": answer, "log": Array(log.prefix(12))]
+        return ["state": names[state] ?? "?", "linked": isLinked, "provider": provider?.rawValue ?? "", "mtu": mtu, "subscribed": subscriber != nil, "question": question, "answer": answer, "log": Array(log.prefix(12)), "nearby": Array(nearby.values).sorted()]
     }
 
     func devAsk(_ text: String) {
@@ -248,8 +279,12 @@ extension WatchLink: CBCentralManagerDelegate, CBPeripheralDelegate {
 
     func centralManager(_ central: CBCentralManager, didDiscover p: CBPeripheral, advertisementData: [String: Any], rssi: NSNumber) {
         if savedID == nil {
-            candidate = p; state = .found
-            note(L("Montre trouvée", "Watch found") + " (\(rssi) dBm)")
+            let ids = (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? []) + (advertisementData[CBAdvertisementDataOverflowServiceUUIDsKey] as? [CBUUID] ?? [])
+            let name = advertisementData[CBAdvertisementDataLocalNameKey] as? String ?? p.name ?? ""
+            if !name.isEmpty || !ids.isEmpty { nearby[p.identifier] = (name.isEmpty ? L("sans nom", "no name") : name) + " \(rssi) dBm " + ids.map { String($0.uuidString.prefix(8)) }.joined(separator: " ") }
+            if ids.contains(watchUUID) { offer(p, "\(name) \(rssi) dBm") }
+            else if ids.contains(reversedUUID) { offer(p, "\(name) \(rssi) dBm, " + L("identifiant inversé", "reversed id")) }
+            else if name.localizedCaseInsensitiveContains("gear s") { offer(p, "\(name) \(rssi) dBm, " + L("par son nom", "by name")) }
         } else if p.identifier == savedID, p.state == .disconnected { attach(p) }
     }
 

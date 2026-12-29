@@ -33,7 +33,7 @@ struct HomeView: View {
                 if let build = remote.newerBuild {
                     Section {
                         Label(L("Version \(build) disponible (tu as la \(RemoteConfig.build))", "Build \(build) available (you have \(RemoteConfig.build))"), systemImage: "arrow.down.circle")
-                    } footer: { Text(L("Lance « Install GearBridge » sur le Mac.", "Run “Install GearBridge” on the Mac.")) }
+                    } footer: { Text(L("Installe le nouveau GearBridge.ipa avec Sideloadly, avec le même identifiant Apple.", "Install the new GearBridge.ipa with Sideloadly, using the same Apple ID.")) }
                 }
                 Section(L("Montre", "Watch")) {
                     Label(status.0, systemImage: status.1).font(.headline)
@@ -79,10 +79,15 @@ struct HomeView: View {
                 } header: { Text(L("Développeur", "Developer")) } footer: {
                     Text(L("Laisse l’outil de développement lire les logs et ajuster l’app par WiFi (même réseau). Coupe-le quand l’app est au point.", "Lets the dev tool read logs and tune the app over WiFi (same network). Turn it off once the app is finished."))
                 }
+                if !link.nearby.isEmpty {
+                    Section(L("Bluetooth autour de l’iPhone", "Bluetooth around the iPhone")) {
+                        ForEach(link.nearby.values.sorted(), id: \.self) { Text($0).font(.caption.monospaced()) }
+                    }
+                }
                 Section("Journal") {
                     if link.log.isEmpty { Text(L("Rien pour l’instant", "Nothing yet")).foregroundStyle(.secondary) }
                     ForEach(Array(link.log.prefix(25).enumerated()), id: \.offset) { Text($0.element).font(.caption.monospaced()).textSelection(.enabled) }
-                    if !link.log.isEmpty { ShareLink(L("Partager le journal", "Share the log"), item: link.log.joined(separator: "\n")) }
+                    if !link.log.isEmpty { ShareLink(L("Partager le journal", "Share the log"), item: (link.log + ["--- " + L("Autour", "Nearby")] + link.nearby.values.sorted()).joined(separator: "\n")) }
                 }
             }
             .navigationTitle("Gear Bridge")
